@@ -1,6 +1,6 @@
 # OpenStreamPlayer
 
-OpenStreamPlayer is a native Electron app for streaming M3U8/IPTV content with EPG (Electronic Program Guide), favorites, and responsive channel browsing. Works on macOS and Windows.
+OpenStreamPlayer is a native Electron app for streaming M3U8/IPTV content with EPG (Electronic Program Guide), favorites, and responsive channel browsing. Works on macOS (Apple Silicon), Windows, and Linux.
 
 ## Features
 
@@ -17,6 +17,39 @@ OpenStreamPlayer is a native Electron app for streaming M3U8/IPTV content with E
 - 🔠 Compact text by default with an optional larger font setting
 - 🚀 Native desktop app using Electron
 - 💻 Cross-platform (macOS, Windows, Linux)
+
+## Home and playback
+
+Configure a source on first launch; later source changes live in the Settings icon.
+Home opens first with Continue Watching for movies and individual episodes, recently watched
+live channels, and recently finished VOD. Playback positions are saved locally every five
+seconds and on pause, seek, stop, and close. Resume entries are separated by source/account;
+completed titles restart from the beginning. Saved movies and episodes offer Resume or
+Start from beginning; the × on history cards removes an entry. The EPG menu has favorites
+and searchable category filters. Player quality controls appear only for multiple HLS
+levels, captions only when tracks exist, and the guide panel only with current/upcoming data. Navigation lives in a compact left menu.
+Searchable categories are available in Live TV, Movies, and Series.
+Live TV has category counts, search, favorites,
+and a recently viewed list (up to 30 successfully played live channels, saved locally).
+Selecting a channel opens the dedicated player. **Back to browsing**, Movies, and Series
+keep that same stream running in the mini player; expand it to return or close it to stop.
+The library virtualizes channel rows for large catalogs and is arranged for 1920×1080 desktops.
+Movies and Series use a compact poster dashboard, four category shelves, search, and paginated
+category results. VOD playback has a full-width expandable timeline with buffered progress,
+elapsed/remaining time, keyboard seeking, and ten-second skip controls.
+
+HLS playlists use hls.js; direct MPEG-TS and FLV use mpegts.js. Extensionless HTTP streams
+are detected from their response content type and a bounded prefix probe. Native media files
+use the video element, with codec support determined by the runtime. HLS segment formats
+are handled by hls.js rather than interpreted as standalone URLs. Xtream **Live stream format**
+can be Automatic, HLS, or MPEG-TS; Automatic prefers TS when the provider advertises it.
+Live channels appear before the larger VOD catalog finishes loading. Xtream guide data is
+cached locally per source and restored on startup. Background refresh checks favorites first,
+then recently watched channels, then the rest of the library. Only valid current/upcoming
+schedules appear in the guide, with times converted to the computer timezone. Now & Next
+is a single horizontally scrolling row. A separate XMLTV URL can also be configured.
+
+Development checks: `npx react-scripts test --watchAll=false --runInBand` and `npm run react-build`.
 
 ## Installation
 

@@ -1,0 +1,25 @@
+import React from 'react';
+const paths = {
+  play: <path d="m8 4 12 8-12 8Z" fill="currentColor" stroke="none" />,
+  pause: <><path d="M8 5v14M16 5v14" strokeWidth="4"/></>,
+  stop: <rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none" />,
+  volume: <><path d="m11 4-6 5H2v6h3l6 5ZM15 8a6 6 0 0 1 0 8M18 5a10 10 0 0 1 0 14"/></>,
+  muted: <><path d="m11 4-6 5H2v6h3l6 5ZM16 9l6 6M22 9l-6 6"/></>,
+  fullscreen: <path d="M9 3H3v6M15 3h6v6M3 15v6h6M21 15v6h-6"/>,
+  exitFullscreen: <path d="M3 9h6V3M21 9h-6V3M9 21v-6H3M15 21v-6h6"/>,
+  pip: <><rect x="2" y="4" width="20" height="16" rx="2"/><rect x="12" y="11" width="7" height="6" rx="1" fill="currentColor" stroke="none"/></>,
+  close: <path d="m6 6 12 12M18 6 6 18"/>,
+  guide: <><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 8h18M9 8v13M12 12h6M12 17h6"/></>,
+  home: <><path d="m3 10 9-7 9 7v11h-6v-7H9v7H3Z"/></>,
+  tv: <><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M8 23h8M8 1l4 4 4-4"/></>,
+  movie: <><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 3v18M17 3v18M3 8h4M3 16h4M17 8h4M17 16h4"/></>,
+  series: <><rect x="3" y="8" width="18" height="13" rx="2"/><path d="M6 4h12M9 1h6"/></>,
+  settings: <><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/><path d="m9 3 1-2h4l1 2 2 1 2-.2 2 3-1 2v3l1 2-2 3-2-.2-2 1-1 2h-4l-1-2-2-1-2 .2-2-3 1-2V9L3 7l2-3 2 .2Z" transform="translate(0 1) scale(1 .95)"/></>,
+  refresh: <><path d="M20 7a9 9 0 1 0 1 8M20 3v5h-5"/></>,
+  search: <><circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/></>,
+  chevron: <path d="m8 4 8 8-8 8"/>,
+  rewind: <><path d="M5 7a8 8 0 1 1-1 9M5 3v5h5"/><text x="12" y="16" textAnchor="middle" fill="currentColor" stroke="none" fontSize="8" fontWeight="bold">10</text></>,
+  forward: <><path d="M19 7a8 8 0 1 0 1 9M19 3v5h-5"/><text x="12" y="16" textAnchor="middle" fill="currentColor" stroke="none" fontSize="8" fontWeight="bold">10</text></>,
+  expand: <path d="m4 9 8-6 8 6M4 15l8 6 8-6"/>,
+};
+export default function Icon({ name, size = 20 }) { return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name]}</svg>; }

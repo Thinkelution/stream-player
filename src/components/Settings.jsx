@@ -9,6 +9,7 @@ function Settings({ isOpen, onClose, onSave }) {
   const [xtreamServer, setXtreamServer] = useState('');
   const [xtreamUser, setXtreamUser] = useState('');
   const [xtreamPass, setXtreamPass] = useState('');
+  const [liveStreamFormat, setLiveStreamFormat] = useState('auto');
   const [m3uUrl, setM3uUrl] = useState('');
   const [epgUrl, setEpgUrl] = useState(DEFAULT_EPG_URL);
   const [fontSize, setFontSize] = useState('compact');
@@ -22,6 +23,7 @@ function Settings({ isOpen, onClose, onSave }) {
       setXtreamServer(config.xtreamServer || '');
       setXtreamUser(config.xtreamUser || '');
       setXtreamPass(config.xtreamPass || '');
+      setLiveStreamFormat(config.liveStreamFormat || 'auto');
       setM3uUrl(config.m3uUrl || '');
       setEpgUrl(config.epgUrl || DEFAULT_EPG_URL);
       setFontSize(config.fontSize || 'compact');
@@ -40,6 +42,7 @@ function Settings({ isOpen, onClose, onSave }) {
       xtreamServer,
       xtreamUser,
       xtreamPass,
+      liveStreamFormat,
       m3uUrl,
       epgUrl,
       fontSize,
@@ -114,6 +117,14 @@ function Settings({ isOpen, onClose, onSave }) {
                 />
               </div>
 
+              <div className="form-group">
+                <label htmlFor="live-stream-format">Live stream format</label>
+                <select id="live-stream-format" value={liveStreamFormat} onChange={event => setLiveStreamFormat(event.target.value)}>
+                  <option value="auto">Automatic (prefer direct TS)</option>
+                  <option value="m3u8">HLS (.m3u8)</option>
+                  <option value="ts">MPEG-TS (.ts)</option>
+                </select>
+              </div>
               <div className="info-text">
                 The app will automatically construct M3U and EPG URLs from these credentials.
               </div>

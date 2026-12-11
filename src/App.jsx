@@ -1,3 +1,6 @@
+import useCachedEpg from './useCachedEpg';
+import useBackgroundEpg from './useBackgroundEpg';
+import { parseGuideDate, formatGuideTime, validProgram } from './epgTime';
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import axios from 'axios';
 import './App.css';
@@ -6,6 +9,13 @@ import VideoPlayer from './components/VideoPlayer';
 import EPGGuide from './components/EPGGuide';
 import Settings from './components/Settings';
 import VodBrowser from './components/VodBrowser';
+import Icon from './components/Icon';
+import HomeDashboard from './components/HomeDashboard';
+import ResumeDialog from './components/ResumeDialog';
+import EPGBrowser from './components/EPGBrowser';
+import { readWatchProgress, recordWatchProgress, sourceKeyFor, progressKeyFor, WATCH_STORAGE_KEY } from './watchProgress';
+import { chooseLiveFormat } from './streamFormat';
+import { getChannelKey, getFavoriteKeys, getHistoryKey, readHistory, recordHistory, HISTORY_STORAGE_KEY } from './channelHistory';
 
 const FAVORITES_STORAGE_KEY = 'openStreamPlayerFavorites';
 const DEFAULT_EPG_URL = '';
@@ -49,24 +59,6 @@ const getGuideKeys = (channel) => {
 };
 
 
-const parseGuideDate = (value) => {
-  const raw = String(value || '');
-  const xtreamMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})/);
-  if (xtreamMatch) {
-    const [, year, month, day, hour, minute, second] = xtreamMatch;
-    return new Date(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second));
-  }
-
-  const match = raw.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\s*([+-]\d{4}))?/);
-  if (!match) return new Date(value || 0);
-
-  const [, year, month, day, hour, minute, second, offset] = match;
-  const tz = offset ? `${offset.slice(0, 3)}:${offset.slice(3)}` : 'Z';
-  return new Date(`${year}-${month}-${day}T${hour}:${minute}:${second}${tz}`);
-};
-
-const formatGuideTime = (date) => date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
 const getCurrentProgramsForChannel = (channel, epgData, limit = 4, nowDate = new Date()) => {
   if (!channel) return [];
 
@@ -80,10 +72,10 @@ const getCurrentProgramsForChannel = (channel, epgData, limit = 4, nowDate = new
   return programs
     .map((prog) => ({
       ...prog,
-      startDate: parseGuideDate(prog.start),
-      stopDate: parseGuideDate(prog.stop),
+      startDate: parseGuideDate(prog.start, prog.startTimestamp, prog.timeZone),
+      stopDate: parseGuideDate(prog.stop, prog.stopTimestamp, prog.timeZone),
     }))
-    .filter((prog) => prog.stopDate >= now)
+    .filter((prog) => validProgram(prog, now))
     .sort((a, b) => a.startDate - b.startDate)
     .slice(0, limit)
     .map((prog) => {
@@ -113,14 +105,15 @@ function App() {
     window.electronAPI?.getFullscreen?.().then(setDesktopFullscreen);
     return unsubscribe;
   }, []);
-  const [view, setView] = useState('player');
+  const [view, setView] = useState('home');
+  const [browseView, setBrowseView] = useState('home');
   const [seriesDetail, setSeriesDetail] = useState(null);
   const selectionRequest = useRef(0);
   const [channels, setChannels] = useState([]);
+  const liveChannels = useMemo(() => channels.filter(channel => (channel.contentType || 'live') === 'live'), [channels]);
   const [activeChannels, setActiveChannels] = useState([]);
   const [activeChannelListLabel, setActiveChannelListLabel] = useState('Channels');
   const [selectedChannel, setSelectedChannel] = useState(null);
-  const [epgData, setEpgData] = useState({});
   const [loading, setLoading] = useState(true);
   const [loadingProgress, setLoadingProgress] = useState(initialLoadingProgress);
   const [epgLoading, setEpgLoading] = useState(false);
@@ -143,6 +136,65 @@ function App() {
   });
 
 
+  const [recentKeys, setRecentKeys] = useState(readHistory);
+  useEffect(() => {
+    try { localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(recentKeys)); } catch { /* History is optional when storage is full. */ }
+  }, [recentKeys]);
+  const liveChannelsByHistoryKey = useMemo(() => new Map(liveChannels.map(channel => [getHistoryKey(channel), channel])), [liveChannels]);
+  const recentChannels = useMemo(() => recentKeys.map(key => liveChannelsByHistoryKey.get(key)).filter(Boolean), [liveChannelsByHistoryKey, recentKeys]);
+  const handlePlaybackStarted = useCallback((channel) => {
+    setRecentKeys(current => recordHistory(current, channel));
+  }, []);
+
+  const sourceKey = sourceKeyFor(config);
+  const [epgData, setEpgData, epgCacheReady] = useCachedEpg(sourceKey);
+  const priorityEpgChannels = useMemo(() => {
+    const favoriteSet = new Set(favorites);
+    const ordered = [...liveChannels.filter(channel => getFavoriteKeys(channel).some(key => favoriteSet.has(key))), ...recentChannels];
+    return [...new Map(ordered.map(channel => [channel.url, channel])).values()];
+  }, [liveChannels, favorites, recentChannels]);
+  const [watchProgress, setWatchProgress] = useState(readWatchProgress);
+  const watchProgressRef = useRef(watchProgress);
+  const [resumeRequest, setResumeRequest] = useState(null);
+  const suppressedProgress = useRef(new Set());
+  const resetProgressTokens = useRef(new Map());
+  const persistProgress = useCallback(next => {
+    watchProgressRef.current = next;
+    try { localStorage.setItem(WATCH_STORAGE_KEY, JSON.stringify(next)); } catch { /* Keep the in-memory history. */ }
+    setWatchProgress(next);
+  }, []);
+  const removeProgress = entry => {
+    suppressedProgress.current.add(`${entry.source}|${entry.key}`);
+    persistProgress(watchProgressRef.current.filter(item => item.source !== entry.source || item.key !== entry.key));
+  };
+  const removeLiveHistory = channel => setRecentKeys(current => current.filter(key => key !== getHistoryKey(channel)));
+  const currentProgress = useMemo(() => watchProgress.filter(entry => entry.source === sourceKey), [watchProgress, sourceKey]);
+  const handleWatchProgress = useCallback((channel, position, duration, ended) => {
+    const historyKey = `${channel.watchSource || sourceKey}|${progressKeyFor(channel)}`;
+    if (suppressedProgress.current.has(historyKey)) return;
+    if (resetProgressTokens.current.has(historyKey) && resetProgressTokens.current.get(historyKey) !== channel.playbackToken) return;
+    const next = recordWatchProgress(watchProgressRef.current, channel.watchSource || sourceKey, channel, position, duration, ended);
+    if (next === watchProgressRef.current) return;
+    watchProgressRef.current = next;
+    // Persist synchronously so pause/close/pagehide retain the last position.
+    try { localStorage.setItem(WATCH_STORAGE_KEY, JSON.stringify(next)); } catch { /* Keep in-memory progress when storage is unavailable. */ }
+    setWatchProgress(next);
+  }, [sourceKey]);
+  const withResume = channel => {
+    const saved = watchProgressRef.current.find(entry => entry.source === sourceKey && entry.key === progressKeyFor(channel));
+    return { ...channel, watchSource: sourceKey, resumeAt: saved && !saved.completed ? saved.position : 0 };
+  };
+  const resumeFromHome = entry => {
+    const saved = entry.channel;
+    const current = channels.find(item => item.contentType === saved.contentType && (saved.contentType === 'series' && saved.seriesId ? item.seriesId === saved.seriesId : saved.streamId ? item.streamId === saved.streamId : item.url === saved.url));
+    let channel = { ...saved, ...current };
+    if (saved.contentType === 'series') {
+      channel = { ...channel, episodeId: saved.episodeId, season: saved.season, episodeNumber: saved.episodeNumber, episodeTitle: saved.episodeTitle,
+        url: saved.episodeId && config.configMode === 'xtream' ? `${(config.xtreamServer || '').replace(/\/+$/, '')}/series/${config.xtreamUser}/${config.xtreamPass}/${saved.episodeId}.${saved.containerExtension || 'mp4'}` : saved.url };
+    }
+    playVod(channel);
+  };
+
   const fullscreenPrograms = useMemo(
     () => getCurrentProgramsForChannel(selectedChannel, epgData, 2, guideNow),
     [selectedChannel, epgData, guideNow]
@@ -153,6 +205,8 @@ function App() {
     const currentProgram = getCurrentProgramsForChannel(channel, epgData, 1, guideNow)[0];
     return currentProgram?.label === 'Now' ? currentProgram : null;
   }, [epgData, guideNow]);
+
+  const getGuidePrograms = useCallback(channel => getCurrentProgramsForChannel(channel, epgData, 4, guideNow), [epgData, guideNow]);
 
   const getCurrentProgramTitleForChannel = useCallback((channel) => {
     const currentProgram = getCurrentProgramForChannel(channel);
@@ -188,7 +242,7 @@ function App() {
       const cachedChannels = await loadCachedPlaylist(startupConfig);
       if (cachedChannels?.length) {
         setChannels(cachedChannels);
-        setSelectedChannel((current) => current || cachedChannels.find(item => item.url) || null);
+
         setLoading(false);
         setError(null);
         fetchEPG(startupConfig);
@@ -288,6 +342,7 @@ function App() {
     m3uUrl: cfg?.m3uUrl || '',
     xtreamServer: getXtreamBaseUrl(cfg),
     xtreamUser: cfg?.xtreamUser || '',
+    liveStreamFormat: cfg?.liveStreamFormat || 'auto',
   });
 
   const readPlaylistCache = async () => {
@@ -365,9 +420,9 @@ function App() {
         setSelectedChannel((current) => {
           if (current) {
             const match = parsed.find((channel) => getChannelKey(channel) === getChannelKey(current));
-            if (match) return current.seriesId && current.url ? { ...match, url: current.url, episodeTitle: current.episodeTitle, season: current.season, episodeNumber: current.episodeNumber } : match;
+            if (match) return current.seriesId && current.url ? { ...current, ...match, url: current.url, episodeTitle: current.episodeTitle, season: current.season, episodeNumber: current.episodeNumber } : match;
           }
-          return parsed.find(item => item.url) || null;
+          return null;
         });
       } else {
         setSelectedChannel(null);
@@ -424,9 +479,11 @@ function App() {
       message: 'Loading categories',
       detail: 'Fetching live, movie, and series groups from the provider catalog.',
     }));
-    const liveCategories = await fetchJSON(getXtreamApiUrl(cfg, 'get_live_categories'));
-    const vodCategories = await fetchJSON(getXtreamApiUrl(cfg, 'get_vod_categories')).catch(() => []);
-    const seriesCategories = await fetchJSON(getXtreamApiUrl(cfg, 'get_series_categories')).catch(() => []);
+    const [liveCategories, vodCategories, seriesCategories] = await Promise.all([
+      fetchJSON(getXtreamApiUrl(cfg, 'get_live_categories')),
+      fetchJSON(getXtreamApiUrl(cfg, 'get_vod_categories')).catch(() => []),
+      fetchJSON(getXtreamApiUrl(cfg, 'get_series_categories')).catch(() => []),
+    ]);
     const liveCategoryMap = buildCategoryMap(liveCategories);
     const vodCategoryMap = buildCategoryMap(vodCategories);
     const seriesCategoryMap = buildCategoryMap(seriesCategories);
@@ -439,9 +496,9 @@ function App() {
     const streams = await fetchJSON(getXtreamApiUrl(cfg, 'get_live_streams'));
     if (!Array.isArray(streams)) throw new Error('Provider did not return a valid live channel list.');
 
-    const vodStreams = await fetchJSON(getXtreamApiUrl(cfg, 'get_vod_streams')).catch(() => []);
-    const seriesStreams = await fetchJSON(getXtreamApiUrl(cfg, 'get_series')).catch(() => []);
     const baseUrl = getXtreamBaseUrl(cfg);
+    const allowedFormats = account?.user_info?.allowed_output_formats;
+    const liveFormat = chooseLiveFormat(cfg.liveStreamFormat, allowedFormats);
 
     const liveItems = streams
       .filter((stream) => stream.stream_id && stream.name && !isXtreamDivider(stream.name))
@@ -451,6 +508,7 @@ function App() {
         group: liveCategoryMap.get(String(stream.category_id)) || 'Other',
         contentType: 'live',
         epgId: stream.epg_channel_id || stream.name,
+        epgTimeZone: account?.server_info?.timezone,
         epgAliases: uniqueValues([
           stream.epg_channel_id,
           stream.name,
@@ -458,8 +516,15 @@ function App() {
           stripChannelPrefix(stripChannelQuality(stream.name)),
         ]),
         streamId: stream.stream_id,
-        url: `${baseUrl}/live/${cfg.xtreamUser}/${cfg.xtreamPass}/${stream.stream_id}.m3u8`,
+        url: `${baseUrl}/live/${cfg.xtreamUser}/${cfg.xtreamPass}/${stream.stream_id}.${liveFormat}`,
       }));
+
+    // Make live channels usable while the much larger VOD catalog loads.
+    setChannels(liveItems);
+    const [vodStreams, seriesStreams] = await Promise.all([
+      fetchJSON(getXtreamApiUrl(cfg, 'get_vod_streams')).catch(() => []),
+      fetchJSON(getXtreamApiUrl(cfg, 'get_series')).catch(() => []),
+    ]);
 
     const movieItems = (Array.isArray(vodStreams) ? vodStreams : [])
       .filter((stream) => stream.stream_id && stream.name)
@@ -502,17 +567,30 @@ function App() {
     return apiItems;
   };
 
-  const playVod = (channel) => {
-    selectionRequest.current += 1;
-    setSelectedChannel(channel);
+  const startVod = (channel, resumeAt) => {
+    const token = ++selectionRequest.current;
+    const key = `${sourceKey}|${progressKeyFor(channel)}`;
+    suppressedProgress.current.delete(key);
+    if (resumeAt === 0) {
+      resetProgressTokens.current.set(key, token);
+      persistProgress(watchProgressRef.current.filter(entry => entry.source !== sourceKey || entry.key !== progressKeyFor(channel)));
+    }
+    setResumeRequest(null);
+    setSelectedChannel({ ...channel, watchSource: sourceKey, resumeAt, playbackToken: token });
     setView('player');
+  };
+  const playVod = channel => {
+    const saved = watchProgressRef.current.find(entry => entry.source === sourceKey && entry.key === progressKeyFor(channel));
+    if (saved && !saved.completed && saved.position > 0) setResumeRequest({ channel, position: saved.position });
+    else startVod(channel, 0);
   };
 
   const handleSelectChannel = async (channel) => {
     const request = ++selectionRequest.current;
     setError(null);
     if (channel.contentType !== 'series' || channel.url || !channel.seriesId) {
-      setSelectedChannel(channel);
+      if (['movie', 'series'].includes(channel.contentType)) { playVod(channel); return; }
+      setSelectedChannel(withResume(channel));
       setView('player');
       return;
     }
@@ -520,6 +598,7 @@ function App() {
     if (document.fullscreenElement) await document.exitFullscreen();
     if (request !== selectionRequest.current) return;
     setView('series');
+    setBrowseView('series');
     setSeriesDetail({ channel, loading: true });
     try {
       if (!canUseXtreamApi(config)) throw new Error('Configure Xtream access to browse this series.');
@@ -527,6 +606,8 @@ function App() {
       const episodes = Object.entries(info?.episodes || {}).flatMap(([season, items]) =>
         (Array.isArray(items) ? items : []).filter(item => item?.id).map(episode => ({
           ...channel,
+          episodeId: episode.id,
+          containerExtension: episode.container_extension || 'mp4',
           season: episode.season ?? season,
           episodeNumber: episode.episode_num ?? '?',
           episodeTitle: episode.title || channel.name,
@@ -542,13 +623,14 @@ function App() {
   const changeView = (next) => {
     selectionRequest.current += 1;
     setView(next);
+    if (next !== 'player') setBrowseView(next);
     setSeriesDetail(null);
   };
 
 
   useEffect(() => {
     const handleChannelKeydown = (event) => {
-      const navigationChannels = activeChannels.length ? activeChannels : channels;
+      const navigationChannels = activeChannels;
       if (view !== 'player' || settingsOpen || !navigationChannels.length || !selectedChannel) return;
       if (!['ArrowUp', 'ArrowDown'].includes(event.key)) return;
 
@@ -576,19 +658,23 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [channels, activeChannels, selectedChannel, settingsOpen, view]);
 
-  const fetchXtreamChannelEpg = async (channel, cfg) => {
+  const fetchXtreamChannelEpg = async (channel, cfg, isCurrent) => {
     try {
-      setEpgLoading(true);
+      if (!isCurrent) setEpgLoading(true);
       const response = await fetchJSON(getXtreamApiUrl(cfg, 'get_short_epg', {
         stream_id: channel.streamId,
         limit: 6,
       }));
+      if (isCurrent && !isCurrent()) return;
       const listings = Array.isArray(response?.epg_listings) ? response.epg_listings : [];
       if (!listings.length) return;
 
       const programs = listings.map((item) => ({
         start: item.start,
         stop: item.end,
+        startTimestamp: item.start_timestamp,
+        stopTimestamp: item.stop_timestamp || item.end_timestamp,
+        timeZone: channel.epgTimeZone,
         title: decodeBase64Text(item.title) || 'N/A',
         description: decodeBase64Text(item.description),
       }));
@@ -600,9 +686,18 @@ function App() {
     } catch (err) {
       console.error('Failed to load Xtream channel EPG:', err);
     } finally {
-      setEpgLoading(false);
+      if (!isCurrent) setEpgLoading(false);
     }
   };
+
+  const backgroundEpgLoading = useBackgroundEpg({
+    channels: liveChannels,
+    enabled: epgCacheReady && canUseXtreamApi(config),
+    priorityChannels: priorityEpgChannels,
+    sourceKey: JSON.stringify([config.xtreamServer, config.xtreamUser, config.xtreamPass]),
+    getPrograms: getGuidePrograms,
+    loadGuide: (channel, isCurrent) => fetchXtreamChannelEpg(channel, config, isCurrent),
+  });
 
   const decodeBase64Text = (value) => {
     if (!value) return '';
@@ -647,7 +742,9 @@ function App() {
   const fetchEPG = async (cfg = null) => {
     try {
       setEpgLoading(true);
-      const epgUrl = getEpgUrl(cfg);
+      const effectiveConfig = cfg || config;
+      if (canUseXtreamApi(effectiveConfig) && !effectiveConfig.epgUrl) return;
+      const epgUrl = effectiveConfig.epgUrl || getEpgUrl(effectiveConfig);
       if (!epgUrl) {
         console.log('No EPG URL configured');
         return;
@@ -682,15 +779,6 @@ function App() {
 
     return err?.message || 'Unknown error';
   };
-
-  const getChannelKey = (channel) => `${channel.name}|${channel.group}|${channel.contentType || 'live'}|${channel.streamId || channel.seriesId || channel.url}`;
-
-  const getLegacyChannelKey = (channel) => `${channel.name}|${channel.group}|${channel.url}`;
-
-  const getFavoriteKeys = (channel) => uniqueValues([
-    getChannelKey(channel),
-    getLegacyChannelKey(channel),
-  ]);
 
   const isFavorite = (channel) => channel && getFavoriteKeys(channel).some((key) => favorites.includes(key));
 
@@ -838,33 +926,19 @@ function App() {
           <button aria-label="Close window" onClick={() => window.electronAPI.windowAction('close')}>×</button>
         </div>
       </div>}
-      <header className="app-header">
-        <div className="brand-lockup">
-          <div className="brand-mark">OS</div>
-          <div>
-            <h1>OpenStreamPlayer</h1>
-            <p>{channels.length ? `${channels.length} items loaded` : 'Open IPTV player'}</p>
-          </div>
+      <aside className="app-navigation" aria-label="Main navigation">
+        <nav className="library-nav" aria-label="Library pages">
+          {[['home', 'Home', 'home'], ['library', 'Live TV', 'tv'], ['movie', 'Movies', 'movie'], ['series', 'Series', 'series'], ['epg', 'EPG', 'guide']].map(([value, label, icon]) =>
+            <button key={value} className={`nav-entry ${view === value ? 'active' : ''}`} aria-label={label} title={label} aria-current={view === value ? 'page' : undefined} onClick={() => changeView(value)}><Icon name={icon} /><span>{label}</span></button>)}
+        </nav>
+        <div className="nav-utilities">
+          <button onClick={() => setSettingsOpen(true)} className="nav-entry" aria-label="Settings" title="Settings"><Icon name="settings" /><span>Settings</span></button>
+          <button onClick={() => (hasConfiguredSource(config) ? fetchPlaylist(config, { manual: true }) : setSettingsOpen(true))} disabled={loading} className="nav-entry" aria-label="Refresh library" title={loading ? 'Loading library' : 'Refresh library'}>{loading ? <span className="mini-spinner" /> : <Icon name="refresh" />}<span>{loading ? 'Updating…' : 'Refresh'}</span></button>
         </div>
-        <div className="header-buttons">
-          <nav className="library-nav" aria-label="Library pages">
-            {[['player', 'Player / Live'], ['movie', 'Movies'], ['series', 'Series']].map(([value, label]) =>
-              <button key={value} className={`btn ${view === value ? 'btn-primary' : 'btn-secondary'}`} onClick={() => changeView(value)}>{label}</button>)}
-          </nav>
-          <button onClick={() => setSettingsOpen(true)} className="btn btn-secondary">
-            Settings
-          </button>
-          <button
-            onClick={() => (hasConfiguredSource(config) ? fetchPlaylist(config, { manual: true }) : setSettingsOpen(true))}
-            disabled={loading}
-            className="btn btn-primary"
-          >
-            {loading ? <span className="mini-spinner" /> : null}
-            {loading ? 'Loading' : hasConfiguredSource(config) ? 'Refresh' : 'Add Playlist'}
-          </button>
-        </div>
-      </header>
+      </aside>
+      <div className="workspace-content">
 
+      <ResumeDialog request={resumeRequest} onCancel={() => setResumeRequest(null)} onChoose={resume => startVod(resumeRequest.channel, resume ? resumeRequest.position : 0)} />
       <Settings
         isOpen={settingsOpen}
         onClose={() => setSettingsOpen(false)}
@@ -878,13 +952,18 @@ function App() {
         }}
       />
 
+      {view === 'home' && <HomeDashboard progress={currentProgress} recentChannels={recentChannels} onResume={resumeFromHome} onRemoveProgress={removeProgress} onRemoveLive={removeLiveHistory} onSelect={handleSelectChannel} onNavigate={changeView} configured={hasConfiguredSource(config)} onSetup={() => setSettingsOpen(true)} loading={loading} />}
+      {view === 'epg' && <EPGBrowser channels={liveChannels} favorites={favorites} getPrograms={getGuidePrograms} loading={backgroundEpgLoading} onSelect={handleSelectChannel} />}
+      {view === 'library' && <div className="browse-heading"><div><span className="eyebrow">Your television, your pace</span><h2>What would you like to watch?</h2><p>Choose a category, find a channel, and settle in.</p></div></div>}
+      {view === 'player' && <div className="watch-navigation"><button className="btn btn-secondary" onClick={() => setView(browseView)}>← Back to browsing</button><span>Keep watching while you explore your library.</span></div>}
       {error && <div className="error-banner">{error}</div>}
 
-      {view !== 'player' && <VodBrowser type={view} channels={channels} detail={view === 'series' ? seriesDetail : null}
+      {(view === 'movie' || view === 'series') && <VodBrowser type={view} channels={channels} loading={loading} detail={view === 'series' ? seriesDetail : null}
         onSelect={handleSelectChannel} onPlay={playVod} onBack={() => changeView('series')}
         onRetry={() => handleSelectChannel(seriesDetail.channel)} />}
-      <div className="app-container" style={view !== 'player' ? { display: 'none' } : undefined}>
-        <div className="player-section">
+      <div className={`app-container guided-layout view-${view} ${selectedChannel ? 'has-playback' : ''} ${channels.length ? 'has-library' : ''}`}>
+        <div className={`player-section ${view !== 'player' && selectedChannel?.url ? 'mini-player' : ''}`} aria-label={view !== 'player' && selectedChannel ? 'Mini player' : 'Player'}>
+          {view !== 'player' && selectedChannel?.url && <div className="mini-player-heading"><strong>{selectedChannel.name}</strong><button onClick={() => setView('player')} aria-label="Expand mini player">↗</button><button onClick={() => setSelectedChannel(null)} aria-label="Close mini player">×</button></div>}
           {loading && channels.length === 0 ? (
             <div className="state-panel loading-panel">
               <div className="spinner" />
@@ -906,7 +985,10 @@ function App() {
             <>
               <VideoPlayer
                 channel={selectedChannel}
-                channels={activeChannels.length ? activeChannels : channels}
+                onPlaybackStarted={handlePlaybackStarted}
+                onWatchProgress={handleWatchProgress}
+                mini={view !== 'player'}
+                channels={activeChannels}
                 channelListLabel={activeChannelListLabel}
                 fullscreenPrograms={fullscreenPrograms}
                 getCurrentProgram={getCurrentProgramForChannel}
@@ -917,7 +999,7 @@ function App() {
                 onToggleFavorite={() => toggleFavorite(selectedChannel)}
               />
               {selectedChannel.seriesId && <button className="btn btn-secondary" onClick={() => handleSelectChannel({ ...selectedChannel, url: '' })}>Seasons and episodes</button>}
-              <EPGGuide channel={selectedChannel} epgData={epgData} loading={epgLoading} />
+              {(selectedChannel.contentType || 'live') === 'live' && <EPGGuide channel={selectedChannel} epgData={epgData} loading={epgLoading} now={guideNow} />}
             </>
           ) : (
             <div className={`state-panel ${error ? 'error-panel' : 'empty-panel'}`}>
@@ -937,12 +1019,14 @@ function App() {
           )}
         </div>
 
-        <aside className="sidebar">
+        <aside className="sidebar library-browser" aria-label="Browse channels">
           <ChannelList
-            channels={channels}
+            channels={liveChannels}
             selectedChannel={selectedChannel}
             onSelect={handleSelectChannel}
             favorites={favorites}
+            recentChannels={recentChannels}
+            onRemoveRecent={removeLiveHistory}
             onToggleFavorite={toggleFavorite}
             loading={loading}
             getFavoriteKeys={getFavoriteKeys}
@@ -950,6 +1034,7 @@ function App() {
             onVisibleChannelsChange={handleVisibleChannelsChange}
           />
         </aside>
+      </div>
       </div>
     </div>
   );

@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import HLS from 'hls.js';
+import { knownStreamFormat, detectStreamFormat } from '../streamFormat';
 import usePictureInPicture from './usePictureInPicture';
+import Icon from './Icon';
+import useWatchProgress from './useWatchProgress';
 
 const PLAYBACK_START_TIMEOUT_MS = 30000;
 const BUFFERING_STALL_RECOVERY_MS = 12000;
@@ -15,9 +18,30 @@ const formatMediaTime = (seconds) => {
   return `${minutes}:${String(secs).padStart(2, '0')}`;
 };
 
-function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fullscreenPrograms = [], getCurrentProgram, selectedChannel, onSelectChannel, isFavorite, onToggleFavorite, getChannelKey }) {
+function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress, channels = [], channelListLabel = 'Channels', fullscreenPrograms = [], getCurrentProgram, selectedChannel, onSelectChannel, isFavorite, onToggleFavorite, getChannelKey }) {
   const videoRef = useRef(null);
+  const playbackCallbackRef = useRef(onPlaybackStarted);
+  const channelRef = useRef(channel);
+  const recordedSessionRef = useRef(null);
+  playbackCallbackRef.current = onPlaybackStarted;
+  channelRef.current = channel;
+  const streamUrl = channel?.url;
+  const contentType = channel?.contentType;
+  const playbackToken = channel?.playbackToken;
+
   const hlsRef = useRef(null);
+  const transportRef = useRef(null);
+  const [detectedFormat, setDetectedFormat] = useState(null);
+  const streamFormat = knownStreamFormat(streamUrl) || (detectedFormat?.url === streamUrl ? detectedFormat.format : null);
+  useEffect(() => {
+    if (!streamUrl || knownStreamFormat(streamUrl)) return undefined;
+    const controller = new AbortController();
+    detectStreamFormat(streamUrl, controller.signal).catch(() => 'native').then(format => {
+      if (!controller.signal.aborted) setDetectedFormat({ url: streamUrl, format });
+    });
+    return () => controller.abort();
+  }, [streamUrl]);
+
   const startTimerRef = useRef(null);
   const controlsTimerRef = useRef(null);
   const drawerTimerRef = useRef(null);
@@ -34,6 +58,8 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [isSeeking, setIsSeeking] = useState(false);
+  const [timelineExpanded, setTimelineExpanded] = useState(false);
+  const [bufferedTime, setBufferedTime] = useState(0);
   const [levels, setLevels] = useState([]);
   const [selectedLevel, setSelectedLevel] = useState(-1);
   const [captions, setCaptions] = useState([]);
@@ -43,7 +69,9 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [channelDrawerVisible, setChannelDrawerVisible] = useState(false);
 
-  const pip = usePictureInPicture(videoRef, channel, isFullscreen, isStopped);
+  const saveWatchProgress = useWatchProgress(videoRef, channel, onWatchProgress, reloadNonce);
+
+  const pip = usePictureInPicture(videoRef, streamUrl, isFullscreen, isStopped);
 
   const isActiveSession = useCallback((sessionId) => streamSessionRef.current === sessionId, []);
 
@@ -67,7 +95,7 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
 
 
   const destroyHls = useCallback((hls = hlsRef.current) => {
-    if (hls) hls.destroy();
+    if (hls && hlsRef.current === hls) hls.destroy();
     if (hlsRef.current === hls) hlsRef.current = null;
   }, []);
 
@@ -82,10 +110,13 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
   }, []);
 
   const stopStream = useCallback((manual = true) => {
+    saveWatchProgress();
     streamSessionRef.current += 1;
     stoppedRef.current = manual;
     window.clearTimeout(startTimerRef.current);
     destroyHls();
+    transportRef.current?.destroy();
+    transportRef.current = null;
     resetVideoElement();
     setIsBuffering(false);
     setHasPlaybackStarted(false);
@@ -98,10 +129,10 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
     setDuration(0);
     setControlsVisible(true);
     if (manual) setIsStopped(true);
-  }, [destroyHls, resetVideoElement]);
+  }, [destroyHls, resetVideoElement, saveWatchProgress]);
 
   const markPlaybackStarted = useCallback((sessionId) => {
-    if (!isActiveSession(sessionId)) return;
+    if (!isActiveSession(sessionId) || stoppedRef.current) return;
 
     window.clearTimeout(startTimerRef.current);
     setIsBuffering(false);
@@ -122,13 +153,6 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
     setIsPlaying(false);
     setControlsVisible(true);
   }, [isActiveSession]);
-
-  const handleVideoProgress = () => {
-    const video = videoRef.current;
-    if (!video || stoppedRef.current) return;
-
-    if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) markPlaybackStarted(streamSessionRef.current);
-  };
 
   const startBuffering = useCallback(() => {
     if (stoppedRef.current) return;
@@ -202,13 +226,14 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
   }, []);
 
   useEffect(() => {
-    if (!channel || !videoRef.current) return undefined;
+    if (!streamUrl || !streamFormat || !videoRef.current) return undefined;
 
     const sessionId = streamSessionRef.current + 1;
     streamSessionRef.current = sessionId;
 
     const video = videoRef.current;
-    const url = channel.url;
+    const url = streamUrl;
+    let recoveryAttempts = 0;
     window.clearTimeout(startTimerRef.current);
     destroyHls();
     video.pause();
@@ -228,6 +253,7 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
     setCurrentTime(0);
     setDuration(0);
     setIsSeeking(false);
+    setBufferedTime(0);
     setControlsVisible(true);
 
     startTimerRef.current = window.setTimeout(() => {
@@ -237,15 +263,15 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
       );
     }, PLAYBACK_START_TIMEOUT_MS);
 
-    const shouldUseHls = HLS.isSupported() && /\.m3u8(?:$|[?#])/i.test(url);
+    const shouldUseHls = HLS.isSupported() && streamFormat === 'hls';
 
     if (shouldUseHls) {
       const hls = new HLS({
         lowLatencyMode: false,
         startFragPrefetch: true,
-        maxBufferLength: 90,
-        maxMaxBufferLength: 180,
-        backBufferLength: 60,
+        maxBufferLength: contentType === 'movie' || contentType === 'series' ? 60 : 30,
+        maxMaxBufferLength: 60,
+        backBufferLength: 15,
         liveSyncDurationCount: 4,
         liveMaxLatencyDurationCount: 12,
         maxBufferHole: 1.5,
@@ -267,9 +293,7 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
 
         setLevels(hls.levels || []);
         setCaptions(hls.subtitleTracks || []);
-        video.play().catch(() => {
-          markPlaybackStarted(sessionId);
-        });
+        video.play().catch(() => reportPlaybackError(sessionId, 'Playback could not start. Press Play to try again.'));
       });
 
       hls.on(HLS.Events.SUBTITLE_TRACKS_UPDATED, () => {
@@ -280,8 +304,14 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
       hls.on(HLS.Events.ERROR, (event, data) => {
         if (!isActiveSession(sessionId)) return;
 
-        console.error('HLS error:', data);
+        console.warn('Playback diagnostic:', data.type, data.details);
         if (!data.fatal) return;
+        recoveryAttempts += 1;
+        if (recoveryAttempts > 3) {
+          hls.stopLoad();
+          reportPlaybackError(sessionId, 'The stream could not recover. Retry playback or choose another channel.');
+          return;
+        }
 
         if (data.type === HLS.ErrorTypes.NETWORK_ERROR) {
           hls.startLoad();
@@ -308,9 +338,43 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
       };
     }
 
-    if (video.canPlayType('application/vnd.apple.mpegurl') || channel.contentType === 'movie' || channel.contentType === 'series') {
+    if (streamFormat === 'mpegts' || streamFormat === 'flv') {
+      let transport;
+      import('mpegts.js').then(({ default: mpegts }) => {
+        if (!isActiveSession(sessionId)) return;
+        if (!mpegts.isSupported()) {
+          reportPlaybackError(sessionId, 'Transport stream playback is unavailable on this device.');
+          return;
+        }
+        mpegts.LoggingControl.enableAll = false;
+        transport = mpegts.createPlayer({ type: streamFormat, url, isLive: !['movie', 'series'].includes(contentType) }, {
+          enableWorker: true, autoCleanupSourceBuffer: true,
+          autoCleanupMaxBackwardDuration: 30, autoCleanupMinBackwardDuration: 15,
+        });
+        transportRef.current = transport;
+        transport.on(mpegts.Events.ERROR, () => {
+          if (!isActiveSession(sessionId)) return;
+          transport.unload();
+          reportPlaybackError(sessionId, 'Unable to play this transport stream. Retry or choose another channel.');
+        });
+        transport.attachMediaElement(video);
+        transport.load();
+        transport.play()?.catch(() => reportPlaybackError(sessionId, 'Playback could not start. Press Play to try again.'));
+      }).catch(() => reportPlaybackError(sessionId, 'Unable to initialize transport stream playback.'));
+      return () => {
+        if (isActiveSession(sessionId)) streamSessionRef.current += 1;
+        window.clearTimeout(startTimerRef.current);
+        if (transportRef.current === transport && transport) {
+          transport.destroy();
+          transportRef.current = null;
+        }
+        video.pause(); video.removeAttribute('src'); video.load();
+      };
+    }
+
+    if (streamFormat === 'native' || video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = url;
-      video.play().catch(() => markPlaybackStarted(sessionId));
+      video.play().catch(() => reportPlaybackError(sessionId, 'Playback could not start. Press Play to try again.'));
 
       return () => {
         if (isActiveSession(sessionId)) streamSessionRef.current += 1;
@@ -323,7 +387,7 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
 
     reportPlaybackError(sessionId, 'This stream format is not supported on this device.');
     return undefined;
-  }, [channel, reloadNonce, destroyHls, isActiveSession, markPlaybackStarted, reportPlaybackError, startBuffering]);
+  }, [streamUrl, contentType, playbackToken, streamFormat, reloadNonce, destroyHls, isActiveSession, markPlaybackStarted, reportPlaybackError, startBuffering]);
 
 
   useEffect(() => {
@@ -367,7 +431,7 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
     const video = videoRef.current;
     if (!video) return;
 
-    if (isStopped) {
+    if (isStopped || playbackError) {
       setReloadNonce((value) => value + 1);
       return;
     }
@@ -408,7 +472,7 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
 
   const updateVodTime = () => {
     const video = videoRef.current;
-    if (!video) return;
+    if (!video || !isVod) return;
     if (!isSeeking) setCurrentTime(Number.isFinite(video.currentTime) ? video.currentTime : 0);
     setDuration(Number.isFinite(video.duration) ? video.duration : 0);
   };
@@ -416,6 +480,7 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
   const changeSeek = (event) => {
     const nextTime = Number(event.target.value);
     setCurrentTime(nextTime);
+    if (!isSeeking && videoRef.current) videoRef.current.currentTime = nextTime;
   };
 
   const commitSeek = (event) => {
@@ -429,6 +494,24 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
     showControlsTemporarily();
   };
 
+  const skipTime = (seconds) => {
+    const video = videoRef.current;
+    if (!video || !duration) return;
+    video.currentTime = Math.max(0, Math.min(duration, video.currentTime + seconds));
+    setCurrentTime(video.currentTime);
+    showControlsTemporarily();
+  };
+  const updateBufferedTime = () => {
+    const video = videoRef.current;
+    if (!isVod || !video) return;
+    for (let i = 0; i < video.buffered.length; i += 1) {
+      if (video.buffered.start(i) <= video.currentTime && video.buffered.end(i) >= video.currentTime) {
+        setBufferedTime(video.buffered.end(i)); return;
+      }
+    }
+    setBufferedTime(video.currentTime);
+  };
+
   const changeLevel = (event) => {
     const level = Number(event.target.value);
     setSelectedLevel(level);
@@ -436,12 +519,33 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
     showControlsTemporarily();
   };
 
+  useEffect(() => {
+    const tracks = videoRef.current?.textTracks;
+    const update = () => {
+      if (hlsRef.current?.subtitleTracks?.length) return;
+      const available = Array.from(tracks || []).filter(track => ['subtitles', 'captions'].includes(track.kind));
+      setCaptions(available.map(track => ({ name: track.label, lang: track.language, nativeTrack: track })));
+      setSelectedCaption(available.findIndex(track => track.mode === 'showing'));
+    };
+    tracks?.addEventListener?.('addtrack', update);
+    tracks?.addEventListener?.('removetrack', update);
+    tracks?.addEventListener?.('change', update);
+    return () => {
+      tracks?.removeEventListener?.('addtrack', update);
+      tracks?.removeEventListener?.('removetrack', update);
+      tracks?.removeEventListener?.('change', update);
+    };
+  }, [streamUrl, playbackToken]);
+
   const changeCaption = (event) => {
     const track = Number(event.target.value);
     setSelectedCaption(track);
-    if (hlsRef.current) {
+    if (hlsRef.current && !captions.some(item => item.nativeTrack)) {
       hlsRef.current.subtitleDisplay = track !== -1;
       hlsRef.current.subtitleTrack = track;
+    }
+    else {
+      Array.from(videoRef.current?.textTracks || []).filter(item => ['subtitles', 'captions'].includes(item.kind)).forEach((item, index) => { item.mode = index === track ? 'showing' : 'disabled'; });
     }
     showControlsTemporarily();
   };
@@ -464,7 +568,7 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
   const typeLabel = channel.contentType === 'movie' ? 'Movie' : channel.contentType === 'series' ? 'Series' : 'Now playing';
 
   return (
-    <div className="video-player">
+    <div className={`video-player ${mini ? 'is-mini' : ''}`}>
       <div className="player-header">
         <div className="now-playing">
           <div className="channel-logo-large">
@@ -501,6 +605,7 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
           <div className="video-overlay error-overlay">
             <strong>Playback issue</strong>
             <span>{playbackError}</span>
+            <button className="btn btn-primary" onClick={() => setReloadNonce(value => value + 1)}>Retry playback</button>
           </div>
         )}
         {pip.error && <div className="pip-notice" role="status">{pip.error}</div>}
@@ -508,13 +613,19 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
           ref={videoRef}
           autoPlay
           playsInline
-          onLoadedData={() => markPlaybackStarted(streamSessionRef.current)}
           onCanPlay={() => markPlaybackStarted(streamSessionRef.current)}
-          onPlaying={() => markPlaybackStarted(streamSessionRef.current)}
-          onProgress={handleVideoProgress}
+          onPlaying={() => {
+            if (stoppedRef.current) return;
+            markPlaybackStarted(streamSessionRef.current);
+            if (recordedSessionRef.current !== streamSessionRef.current) {
+              recordedSessionRef.current = streamSessionRef.current;
+              playbackCallbackRef.current?.(channelRef.current);
+            }
+          }}
           onLoadedMetadata={updateVodTime}
           onDurationChange={updateVodTime}
           onTimeUpdate={updateVodTime}
+          onProgress={updateBufferedTime}
           onPlay={() => {
             setIsPlaying(true);
             showControlsTemporarily();
@@ -569,33 +680,28 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
             </div>
           </div>
         )}
-        <div className={`player-controls ${controlsVisible ? 'visible' : 'is-hidden'}`}>
+        <div className={`player-controls ${isVod ? 'vod-controls' : ''} ${timelineExpanded ? 'timeline-expanded' : ''} ${controlsVisible || isSeeking || (isVod && timelineExpanded) ? 'visible' : 'is-hidden'}`}>
           <div className="control-left">
             <button type="button" className="icon-control primary-control" onClick={togglePlay} title={isPlaying && !isStopped ? 'Pause' : 'Play'} aria-label={isPlaying && !isStopped ? 'Pause' : 'Play'}>
-              {isPlaying && !isStopped ? '⏸' : '▶'}
+              <Icon name={isPlaying && !isStopped ? 'pause' : 'play'} />
             </button>
             <button type="button" className="icon-control stop-control" onClick={() => stopStream(true)} disabled={isStopped} title="Stop stream" aria-label="Stop stream">
-              ⏹
+              <Icon name="stop" />
             </button>
+            {isVod && <><button className="icon-control skip-control" disabled={!duration} onClick={() => skipTime(-10)} aria-label="Rewind 10 seconds" title="Rewind 10 seconds"><Icon name="rewind" /></button><button className="icon-control skip-control" disabled={!duration} onClick={() => skipTime(10)} aria-label="Forward 10 seconds" title="Forward 10 seconds"><Icon name="forward" /></button></>}
           </div>
           {isVod ? (
-            <div className="vod-seek-control" aria-label="Video seek controls">
-              <span>{formatMediaTime(currentTime)}</span>
-              <input
-                type="range"
-                min="0"
-                max={duration || 0}
-                step="1"
-                value={Math.min(currentTime, duration || currentTime || 0)}
-                onMouseDown={() => setIsSeeking(true)}
-                onTouchStart={() => setIsSeeking(true)}
-                onChange={changeSeek}
-                onMouseUp={commitSeek}
-                onTouchEnd={commitSeek}
-                aria-label="Seek video"
-                disabled={!duration}
-              />
-              <span>{formatMediaTime(duration)}</span>
+            <div className="vod-timeline" aria-label="Video seek controls">
+              <div className="timeline-heading"><span>{channel.episodeTitle || channel.name}</span><button className="timeline-expand" aria-label={timelineExpanded ? 'Collapse timeline' : 'Expand timeline'} aria-expanded={timelineExpanded} onClick={() => setTimelineExpanded(value => !value)} title={timelineExpanded ? 'Collapse timeline' : 'Expand timeline'}><Icon name="expand" size={16} /></button></div>
+              <div className="timeline-track" style={{ '--played': `${duration ? currentTime / duration * 100 : 0}%`, '--buffered': `${duration ? bufferedTime / duration * 100 : 0}%` }}>
+                <input type="range" min="0" max={duration || 0} step="1" value={Math.min(currentTime, duration || currentTime || 0)}
+                  onPointerDown={event => { setIsSeeking(true); event.currentTarget.setPointerCapture?.(event.pointerId); }}
+                  onChange={changeSeek} onPointerUp={commitSeek}
+                  onPointerCancel={() => { setIsSeeking(false); setCurrentTime(videoRef.current?.currentTime || 0); }}
+                  aria-label="Seek video" aria-valuetext={`${formatMediaTime(currentTime)} of ${formatMediaTime(duration)}`} disabled={!duration} />
+              </div>
+              <div className="timeline-times"><span>{formatMediaTime(currentTime)} <small>/ {formatMediaTime(duration)}</small></span><span>−{formatMediaTime(Math.max(0, duration - currentTime))} remaining</span></div>
+              {timelineExpanded && <div className="timeline-detail"><span>{channel.contentType === 'series' ? `Season ${channel.season || '—'} · Episode ${channel.episodeNumber || '—'}` : 'Movie'} · {channel.group}</span><span>Drag to seek · Arrow keys adjust time</span></div>}
             </div>
           ) : (
             <div className="fullscreen-control-guide" aria-label="Current channel and guide">
@@ -616,20 +722,20 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
             </div>
           )}
           <div className="control-right">
-            <select className="control-select" value={selectedLevel} onChange={changeLevel} title="Bitrate / quality" aria-label="Bitrate / quality">
+            {levels.length > 1 && <select className="control-select" value={selectedLevel} onChange={changeLevel} title="Bitrate / quality" aria-label="Bitrate / quality">
               <option value={-1}>Auto</option>
               {levels.map((level, index) => (
                 <option key={index} value={index}>{level.height ? `${level.height}p` : `Level ${index + 1}`}</option>
               ))}
-            </select>
-            <select className="control-select" value={selectedCaption} onChange={changeCaption} disabled={!captions.length} title="Closed captions" aria-label="Closed captions">
+            </select>}
+            {captions.length > 0 && <select className="control-select" value={selectedCaption} onChange={changeCaption} disabled={!captions.length} title="Closed captions" aria-label="Closed captions">
               <option value={-1}>CC Off</option>
               {captions.map((track, index) => (
                 <option key={index} value={index}>{track.name || track.lang || `CC ${index + 1}`}</option>
               ))}
-            </select>
+            </select>}
             <button type="button" className="icon-control" onClick={toggleMute} title={isMuted ? 'Unmute' : 'Mute'} aria-label={isMuted ? 'Unmute' : 'Mute'}>
-              {isMuted ? '🔇' : '🔊'}
+              <Icon name={isMuted ? 'muted' : 'volume'} />
             </button>
             <input className="volume-slider" type="range" min="0" max="1" step="0.05" value={isMuted ? 0 : volume} onChange={changeVolume} aria-label="Volume" />
             {pip.supported && <button type="button" className="icon-control" onClick={pip.toggle}
@@ -637,10 +743,10 @@ function VideoPlayer({ channel, channels = [], channelListLabel = 'Channels', fu
               aria-pressed={pip.active}
               title={pip.active ? 'Exit Picture-in-Picture' : 'Picture-in-Picture'}
               aria-label={pip.active ? 'Exit Picture-in-Picture' : 'Picture-in-Picture'}>
-              <svg width="20" height="16" viewBox="0 0 20 16" aria-hidden="true"><rect x="1" y="1" width="18" height="14" rx="2" fill="none" stroke="currentColor" strokeWidth="1.5" /><rect x="10" y="8" width="7" height="5" rx="1" fill="currentColor" /></svg>
+              <Icon name="pip" />
             </button>}
             <button type="button" className="icon-control" onClick={toggleFullscreen} title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'} aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}>
-              {isFullscreen ? '⤢' : '⛶'}
+              <Icon name={isFullscreen ? 'exitFullscreen' : 'fullscreen'} />
             </button>
           </div>
         </div>

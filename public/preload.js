@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('electronAPI', {
   platform: process.platform,
+  probeStream: (url) => ipcRenderer.invoke('probe-stream', url),
   windowAction: (action) => ipcRenderer.invoke('window-action', action),
   setFullscreen: (enabled) => ipcRenderer.invoke('set-fullscreen', enabled),
   getFullscreen: () => ipcRenderer.invoke('get-fullscreen'),
@@ -13,6 +14,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   fetchM3U: (url) => ipcRenderer.invoke('fetch-m3u', url),
   fetchEPG: (url) => ipcRenderer.invoke('fetch-epg', url),
   fetchJSON: (url, options = {}) => ipcRenderer.invoke('fetch-json', url, options),
+  getEpgCache: (source) => ipcRenderer.invoke('get-epg-cache', source),
+  setEpgCache: (source, cache) => ipcRenderer.invoke('set-epg-cache', source, cache),
   getPlaylistCache: () => ipcRenderer.invoke('get-playlist-cache'),
   setPlaylistCache: (cache) => ipcRenderer.invoke('set-playlist-cache', cache),
 });

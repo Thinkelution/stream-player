@@ -1,3 +1,4 @@
+import { parseGuideDate, formatGuideTime, validProgram } from '../epgTime';
 import React, { useMemo } from 'react';
 
 const normalizeGuideKey = (value) => String(value || '')
@@ -23,25 +24,7 @@ const getGuideKeys = (channel) => {
   return uniqueValues([...rawKeys, ...normalizedKeys]);
 };
 
-function EPGGuide({ channel, epgData, loading }) {
-  const parseXmltvDate = (value) => {
-    const raw = String(value || '');
-    const xtreamMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})/);
-    if (xtreamMatch) {
-      const [, year, month, day, hour, minute, second] = xtreamMatch;
-      return new Date(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second));
-    }
-
-    const match = raw.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\s*([+-]\d{4}))?/);
-    if (!match) return new Date(value || 0);
-
-    const [, year, month, day, hour, minute, second, offset] = match;
-    const tz = offset ? `${offset.slice(0, 3)}:${offset.slice(3)}` : 'Z';
-    return new Date(`${year}-${month}-${day}T${hour}:${minute}:${second}${tz}`);
-  };
-
-  const formatTime = (date) => date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
+function EPGGuide({ channel, epgData, loading, now = new Date() }) {
   const currentPrograms = useMemo(() => {
     if (!channel) return [];
 
@@ -50,25 +33,27 @@ function EPGGuide({ channel, epgData, loading }) {
       .find((items) => Array.isArray(items) && items.length) || [];
     if (!programs.length) return [];
 
-    const now = new Date();
+
 
     return programs
       .map((prog) => ({
         ...prog,
-        startDate: parseXmltvDate(prog.start),
-        stopDate: parseXmltvDate(prog.stop),
+        startDate: parseGuideDate(prog.start, prog.startTimestamp, prog.timeZone),
+        stopDate: parseGuideDate(prog.stop, prog.stopTimestamp, prog.timeZone),
       }))
-      .filter((prog) => prog.stopDate >= now)
+      .filter((prog) => validProgram(prog, now))
       .sort((a, b) => a.startDate - b.startDate)
       .slice(0, 4)
       .map((prog) => {
         const isCurrent = prog.startDate <= now && prog.stopDate >= now;
         return {
           ...prog,
-          label: isCurrent ? 'Now' : formatTime(prog.startDate),
+          label: isCurrent ? 'Now' : formatGuideTime(prog.startDate),
         };
       })
-  }, [channel, epgData]);
+  }, [channel, epgData, now]);
+
+  if (!currentPrograms.length) return null;
 
   return (
     <div className="epg-guide">
@@ -85,7 +70,7 @@ function EPGGuide({ channel, epgData, loading }) {
           <div className="skeleton-line short" />
         </div>
       ) : currentPrograms.length > 0 ? (
-        <div className="programs">
+        <div className="programs" tabIndex={0} aria-label="Upcoming programs">
           {currentPrograms.map((prog, idx) => (
             <div key={idx} className="program">
               <div className="program-title"><span>{prog.label}</span>{prog.title}</div>

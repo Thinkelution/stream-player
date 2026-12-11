@@ -1,5 +1,9 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 
+import CategoryPicker from './CategoryPicker';
+import Icon from './Icon';
+
+const EMPTY_CHANNELS = [];
 const ROW_HEIGHT = 58;
 const OVERSCAN = 8;
 
@@ -9,12 +13,13 @@ const typeLabel = (type) => {
   return 'Live';
 };
 
-function ChannelList({ channels, selectedChannel, onSelect, favorites, onToggleFavorite, loading, getFavoriteKeys, getCurrentProgramTitle, onVisibleChannelsChange }) {
+function ChannelList({ channels, selectedChannel, onSelect, favorites, onToggleFavorite, loading, onRemoveRecent, recentChannels = EMPTY_CHANNELS, getFavoriteKeys, getCurrentProgramTitle, onVisibleChannelsChange }) {
   const [searchTerm, setSearchTerm] = useState('');
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
-  const [selectedGroup, setSelectedGroup] = useState('All');
+  const [selectedGroup, setSelectedGroup] = useState('');
   const [selectedType, setSelectedType] = useState('all');
+  const [collection, setCollection] = useState('all');
   const channelsRef = useRef(null);
 
   const getChannelKey = useCallback((channel) => `${channel.name}|${channel.group}|${channel.contentType || 'live'}|${channel.streamId || channel.seriesId || channel.url}`, []);
@@ -22,55 +27,69 @@ function ChannelList({ channels, selectedChannel, onSelect, favorites, onToggleF
   const favoriteSet = useMemo(() => new Set(favorites), [favorites]);
   const isFavorite = (channel) => getKeysForFavorite(channel).some((key) => favoriteSet.has(key));
 
+  const sourceChannels = collection === 'recent' ? recentChannels : channels;
   const groups = useMemo(() => {
-    const groupSet = new Set(['All', 'Favorites']);
-    channels
-      .filter((ch) => selectedType === 'all' || (ch.contentType || 'live') === selectedType)
-      .forEach((ch) => groupSet.add(ch.group));
-    return Array.from(groupSet).filter((group) => group !== 'Favorites' || favorites.length > 0);
-  }, [channels, favorites.length, selectedType]);
+    const counts = new Map();
+    sourceChannels.forEach(ch => {
+      if (selectedType !== 'all' && (ch.contentType || 'live') !== selectedType) return;
+      if (collection === 'favorites' && !getKeysForFavorite(ch).some(key => favoriteSet.has(key))) return;
+      const group = ch.group || 'Other';
+      counts.set(group, (counts.get(group) || 0) + 1);
+    });
+    return [...counts.entries()].sort(([a], [b]) => a.localeCompare(b));
+  }, [sourceChannels, selectedType, collection, getKeysForFavorite, favoriteSet]);
 
   const indexedChannels = useMemo(() => {
-    return channels.map((channel) => ({
+    return sourceChannels.map((channel) => ({
       channel,
       key: getChannelKey(channel),
       searchText: [channel.name, channel.group, channel.contentType || 'live'].filter(Boolean).join(' ').toLowerCase(),
     }));
-  }, [channels, getChannelKey]);
+  }, [sourceChannels, getChannelKey]);
 
   const filtered = useMemo(() => {
     const terms = searchTerm.trim().toLowerCase().split(/\s+/).filter(Boolean);
 
-    return indexedChannels.filter(({ channel: ch, key, searchText }) => {
+    return indexedChannels.filter(({ channel: ch, searchText }) => {
       const matchesSearch = terms.length === 0 || terms.every((term) => searchText.includes(term));
       const matchesType = selectedType === 'all' || (ch.contentType || 'live') === selectedType;
-      const matchesGroup = selectedGroup === 'All'
-        || (selectedGroup === 'Favorites' && getKeysForFavorite(ch).some((favoriteKey) => favoriteSet.has(favoriteKey)))
-        || ch.group === selectedGroup;
-      return matchesSearch && matchesType && matchesGroup;
+      const matchesGroup = !selectedGroup || (ch.group || 'Other') === selectedGroup;
+      const matchesCollection = collection !== 'favorites' || getKeysForFavorite(ch).some(key => favoriteSet.has(key));
+      return matchesSearch && matchesType && matchesGroup && matchesCollection;
     }).map(({ channel }) => channel);
-  }, [indexedChannels, searchTerm, selectedGroup, selectedType, favoriteSet, getKeysForFavorite]);
+  }, [indexedChannels, collection, searchTerm, selectedGroup, selectedType, favoriteSet, getKeysForFavorite]);
 
   useEffect(() => {
     setScrollTop(0);
     if (channelsRef.current) channelsRef.current.scrollTop = 0;
-  }, [searchTerm, selectedGroup, selectedType]);
+  }, [searchTerm, selectedGroup, selectedType, collection]);
 
 
   useEffect(() => {
-    if (!groups.includes(selectedGroup)) setSelectedGroup('All');
+    if (selectedGroup && !groups.some(([group]) => group === selectedGroup)) setSelectedGroup('');
   }, [groups, selectedGroup]);
 
 
   useEffect(() => {
     const typePrefix = selectedType === 'all' ? '' : `${typeLabel(selectedType)} · `;
-    const groupName = selectedGroup === 'All' ? 'All channels' : selectedGroup;
+    const groupName = selectedGroup || (collection === 'recent' ? 'Recently viewed' : collection === 'favorites' ? 'Favorites' : 'All channels');
     onVisibleChannelsChange?.(filtered, `${typePrefix}${groupName}`);
-  }, [filtered, selectedGroup, selectedType, onVisibleChannelsChange]);
+  }, [filtered, selectedGroup, selectedType, collection, onVisibleChannelsChange]);
+
+  useEffect(() => {
+    const node = channelsRef.current;
+    if (!node) return undefined;
+    const measure = () => setViewportHeight(node.clientHeight);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
 
   const virtualRows = useMemo(() => {
     const visibleCount = Math.ceil((viewportHeight || 1) / ROW_HEIGHT);
-    const startIndex = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
+    const startIndex = Math.max(0, Math.min(filtered.length - visibleCount, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN));
     const endIndex = Math.min(filtered.length, startIndex + visibleCount + OVERSCAN * 2);
 
     return {
@@ -94,20 +113,15 @@ function ChannelList({ channels, selectedChannel, onSelect, favorites, onToggleF
     ['series', `Series ${typeCounts.series || 0}`],
   ].filter(([type, label]) => type === 'all' || !label.endsWith(' 0'));
 
-  const groupLabel = (group) => {
-    if (group === 'All') return `All ${channels.length}`;
-    if (group === 'Favorites') return `Favorites ${favorites.length}`;
-    return group;
-  };
-
   const searchPlaceholder = useMemo(() => {
-    if (selectedGroup === 'Favorites') return 'Search Favorites';
-    if (selectedGroup !== 'All') return `Search ${selectedGroup}`;
+    if (selectedGroup) return `Search ${selectedGroup}`;
+    if (collection === 'recent') return 'Search Recently viewed';
+    if (collection === 'favorites') return 'Search Favorites';
     if (selectedType === 'live') return 'Search Live';
     if (selectedType === 'movie') return 'Search Movies';
     if (selectedType === 'series') return 'Search Series';
     return 'Search All';
-  }, [selectedGroup, selectedType]);
+  }, [selectedGroup, selectedType, collection]);
 
   return (
     <div className="channel-list">
@@ -126,7 +140,7 @@ function ChannelList({ channels, selectedChannel, onSelect, favorites, onToggleF
             className={`type-btn ${selectedType === type ? 'active' : ''}`}
             onClick={() => {
               setSelectedType(type);
-              setSelectedGroup('All');
+              setSelectedGroup('');
             }}
           >
             {label}
@@ -143,25 +157,21 @@ function ChannelList({ channels, selectedChannel, onSelect, favorites, onToggleF
         />
       </div>
 
-      <div className="group-filter">
-        {groups.map((group) => (
-          <button
-            key={group}
-            className={`group-btn ${selectedGroup === group ? 'active' : ''}`}
-            onClick={() => setSelectedGroup(group)}
-          >
-            {groupLabel(group)}
+      <div className="group-filter" aria-label="Channel collections">
+        {[['all', 'All'], ['favorites', 'Favorites'], ['recent', 'Recently viewed']].map(([value, label]) => (
+          <button key={value} className={`group-btn ${collection === value ? 'active' : ''}`}
+            aria-pressed={collection === value}
+            onClick={() => { setCollection(value); setSelectedGroup(''); if (value === 'recent') setSelectedType('all'); }}>
+            {label}
           </button>
         ))}
       </div>
+      <div className="category-filter"><span>Category</span><CategoryPicker groups={groups} value={selectedGroup} onChange={setSelectedGroup} allLabel={`All categories (${groups.reduce((total, [, count]) => total + count, 0)})`} /></div>
 
       <div
         className="channels"
         onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
-        ref={(node) => {
-          channelsRef.current = node;
-          if (node && node.clientHeight !== viewportHeight) setViewportHeight(node.clientHeight);
-        }}
+        ref={channelsRef}
       >
         {loading && channels.length === 0 ? (
           <div className="channel-list-loading">
@@ -178,6 +188,13 @@ function ChannelList({ channels, selectedChannel, onSelect, favorites, onToggleF
               <div
                 key={getChannelKey(channel)}
                 className={`channel-item ${selectedChannel && getChannelKey(selectedChannel) === getChannelKey(channel) ? 'active' : ''}`}
+                role="button"
+                tabIndex={0}
+                onKeyDown={event => {
+                  if (event.target === event.currentTarget && ['Enter', ' '].includes(event.key)) {
+                    event.preventDefault(); onSelect(channel);
+                  }
+                }}
                 onClick={() => onSelect(channel)}
               >
                 <div className="channel-logo-frame">
@@ -188,6 +205,7 @@ function ChannelList({ channels, selectedChannel, onSelect, favorites, onToggleF
                   <span className="channel-group"><b>{typeLabel(channel.contentType)}</b> · {channel.group}</span>
                   {currentProgramTitle && <span className="channel-program">{currentProgramTitle}</span>}
                 </div>
+                {collection === 'recent' && onRemoveRecent && <button className="icon-control" aria-label={`Remove ${channel.name} from recently watched`} title="Remove from recently watched" onClick={event => { event.stopPropagation(); onRemoveRecent(channel); }}><Icon name="close" size={16} /></button>}
                 <button
                   className={`favorite-btn ${isFavorite(channel) ? 'active' : ''}`}
                   onClick={(event) => {
@@ -206,8 +224,8 @@ function ChannelList({ channels, selectedChannel, onSelect, favorites, onToggleF
           </>
         ) : (
           <div className="empty-list">
-            <strong>No channels found</strong>
-            <span>Try a different search or category.</span>
+            <strong>{collection === 'recent' && !recentChannels.length ? 'No recently viewed channels' : 'No channels found'}</strong>
+            <span>{collection === 'recent' && !recentChannels.length ? 'Play a live channel and it will appear here.' : 'Try a different search or category.'}</span>
           </div>
         )}
       </div>

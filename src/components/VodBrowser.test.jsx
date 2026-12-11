@@ -42,3 +42,15 @@ test('failed series requests offer retry and back navigation', () => {
   expect(onRetry).toHaveBeenCalledTimes(1);
   expect(onBack).toHaveBeenCalledTimes(1);
 });
+
+test('dashboard limits poster rows and View all opens paginated results', () => {
+  const channels = Array.from({ length: 5000 }, (_, i) => ({ contentType: 'movie', name: `Title ${i}`, group: `Category ${Math.floor(i / 1000)}`, streamId: i + 1 }));
+  render({ type: 'movie', channels });
+  expect(container.querySelectorAll('.catalog-shelf')).toHaveLength(4);
+  expect(container.querySelectorAll('.poster-card')).toHaveLength(48);
+  click('View all');
+  expect(container.querySelectorAll('.poster-grid .poster-card')).toHaveLength(48);
+  expect(container.textContent).toContain('Page 1 of 21');
+  click('Next'); expect(container.textContent).toContain('Page 2 of 21');
+  click('Discover movies'); expect(container.querySelector('.catalog-hero')).not.toBeNull();
+});

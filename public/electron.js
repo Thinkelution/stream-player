@@ -1,5 +1,6 @@
 const { app, BrowserWindow, Menu, ipcMain, screen } = require('electron');
 const path = require('path');
+const { createHash } = require('crypto');
 const fs = require('fs/promises');
 const isDev = require('electron-is-dev');
 const axios = require('axios');
@@ -143,6 +144,23 @@ ipcMain.handle('fetch-json', async (event, url, options = {}) => {
 });
 
 
+const epgCachePath = source => path.join(app.getPath('userData'), 'epg-cache', createHash('sha256').update(String(source)).digest('hex') + '.json');
+let epgWrites = Promise.resolve();
+ipcMain.handle('get-epg-cache', async (event, source) => {
+  try { return JSON.parse(await fs.readFile(epgCachePath(source), 'utf8')); }
+  catch { return null; }
+});
+ipcMain.handle('set-epg-cache', (event, source, cache) => {
+  epgWrites = epgWrites.catch(() => {}).then(async () => {
+    const target = epgCachePath(source);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target + '.tmp', JSON.stringify(cache), 'utf8');
+    await fs.rename(target + '.tmp', target);
+    return true;
+  }).catch(() => false);
+  return epgWrites;
+});
+
 ipcMain.handle('get-playlist-cache', async () => {
   try {
     const text = await fs.readFile(playlistCachePath(), 'utf8');
@@ -178,4 +196,31 @@ ipcMain.handle('window-action', (event, action) => {
     else mainWindow.maximize();
   }
   if (action === 'close') mainWindow.close();
+});
+
+// Inspect only a small prefix of extensionless streams, then close the probe connection.
+ipcMain.handle('probe-stream', async (event, url) => {
+  if (event.sender !== mainWindow?.webContents || !/^https?:\/\//i.test(url)) return 'native';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await axios.get(url, { responseType: 'stream', signal: controller.signal, headers: playerHeaders });
+    const type = response.headers['content-type'] || '';
+    let bytes = Buffer.alloc(0);
+    for await (const chunk of response.data) {
+      bytes = Buffer.concat([bytes, chunk.subarray(0, 512 - bytes.length)]);
+      if (bytes.length >= 512) break;
+    }
+    response.data.destroy();
+    const text = bytes.toString('utf8').trimStart();
+    if (text.startsWith('#EXTM3U') || /mpegurl/i.test(type)) return 'hls';
+    if (text.startsWith('FLV') || /video\/x-flv/i.test(type)) return 'flv';
+    if (/mp2t/i.test(type) || (bytes[0] === 0x47 && bytes[188] === 0x47)) return 'mpegts';
+    return 'native';
+  } catch {
+    return 'native';
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
 });
