@@ -23,7 +23,7 @@ jobs:
       matrix:
         include:
           - name: macOS Apple Silicon
-            os: macos-15
+            os: macos-26
             command: npm run build-mac
             artifacts: |
               dist/OpenStreamPlayer-*-arm64.dmg
