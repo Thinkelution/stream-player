@@ -1,3 +1,4 @@
+import { browserHlsUrl } from './streamFormat';
 import { knownStreamFormat, sniffStreamFormat, chooseLiveFormat } from './streamFormat';
 import { TextDecoder, TextEncoder } from 'util';
 global.TextDecoder = TextDecoder;
@@ -25,4 +26,12 @@ test('automatic Xtream playback uses an advertised format and respects explicit 
   expect(chooseLiveFormat('auto', ['m3u8'])).toBe('m3u8');
   expect(chooseLiveFormat('m3u8', ['m3u8', 'ts'])).toBe('m3u8');
   expect(chooseLiveFormat(undefined, undefined)).toBe('m3u8');
+});
+
+test('browser handoff converts Xtream live TS to HLS and preserves query parameters', () => {
+  expect(browserHlsUrl({streamId:7,url:'https://example.test/live/user/pass/7.ts?token=example'})).toBe('https://example.test/live/user/pass/7.m3u8?token=example');
+  expect(browserHlsUrl({url:'https://example.test/live.m3u8'})).toBe('https://example.test/live.m3u8');
+  expect(browserHlsUrl({url:'https://example.test/unknown.ts'})).toBeNull();
+  expect(browserHlsUrl({streamId:7,contentType:'movie',url:'https://example.test/movie/user/pass/7.mp4'})).toBeNull();
+  expect(browserHlsUrl({url:'file:///private.m3u8'})).toBeNull();
 });

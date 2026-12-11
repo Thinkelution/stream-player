@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, screen } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, screen, shell } = require('electron');
 const path = require('path');
 const { createHash } = require('crypto');
 const fs = require('fs/promises');
@@ -180,6 +180,16 @@ ipcMain.handle('set-playlist-cache', async (event, cache) => {
     console.warn('Unable to write playlist cache:', error);
     return false;
   }
+});
+
+ipcMain.handle('open-stream-in-browser', async (event, value) => {
+  if (event.sender !== mainWindow?.webContents) return false;
+  try {
+    const url = new URL(value);
+    if (!['http:', 'https:'].includes(url.protocol)) return false;
+    await shell.openExternal(url.href);
+    return true;
+  } catch { return false; }
 });
 
 ipcMain.handle('set-fullscreen', (event, enabled) => {

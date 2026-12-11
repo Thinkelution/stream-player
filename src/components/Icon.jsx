@@ -1,5 +1,6 @@
 import React from 'react';
 const paths = {
+  external: <><path d="M14 3h7v7M21 3 10 14"/><path d="M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/></>,
   play: <path d="m8 4 12 8-12 8Z" fill="currentColor" stroke="none" />,
   pause: <><path d="M8 5v14M16 5v14" strokeWidth="4"/></>,
   stop: <rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none" />,

@@ -113,3 +113,19 @@ test('an explicit restart resets the engine even for the same URL', () => {
   render({ channel: { ...channel, playbackToken: 2, resumeAt: 0 } });
   expect(HLS).toHaveBeenCalledTimes(2);
 });
+
+test('browser handoff releases playback before opening the HLS URL', async () => {
+  window.electronAPI = { openStreamInBrowser: jest.fn(async () => { expect(HLS.instances[0].destroy).toHaveBeenCalled(); return true; }) };
+  render();
+  await act(async () => container.querySelector('[aria-label="Open in browser"]').click());
+  expect(window.electronAPI.openStreamInBrowser).toHaveBeenCalledWith(channel.url);
+  delete window.electronAPI;
+});
+test('failed browser handoff shows a recoverable error without exposing the URL', async () => {
+  window.electronAPI = { openStreamInBrowser: jest.fn().mockResolvedValue(false) };
+  render();
+  await act(async () => container.querySelector('[aria-label="Open in browser"]').click());
+  expect(container.textContent).toContain('Could not open the system browser');
+  expect(container.textContent).not.toContain(channel.url);
+  delete window.electronAPI;
+});

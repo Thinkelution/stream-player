@@ -46,3 +46,18 @@ export async function detectStreamFormat(url, signal) {
     controller.abort();
   }
 }
+
+// Only Xtream live URLs have a known TS-to-HLS equivalent.
+export function browserHlsUrl(channel) {
+  try {
+    const url = new URL(channel?.url);
+    if (!['http:', 'https:'].includes(url.protocol)) return null;
+    if (knownStreamFormat(url.href) === 'hls') return url.href;
+    if ((channel.contentType || 'live') !== 'live' || !channel.streamId) return null;
+    if (/\/live\/[^/]+\/[^/]+\/[^/]+\.ts$/i.test(url.pathname)) {
+      url.pathname = url.pathname.replace(/\.ts$/i, '.m3u8');
+      return url.href;
+    }
+    return null;
+  } catch { return null; }
+}

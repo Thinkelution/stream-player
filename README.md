@@ -26,7 +26,8 @@ live channels, and recently finished VOD. Playback positions are saved locally e
 seconds and on pause, seek, stop, and close. Resume entries are separated by source/account;
 completed titles restart from the beginning. Saved movies and episodes offer Resume or
 Start from beginning; the × on history cards removes an entry. The EPG menu has favorites
-and searchable category filters. Player quality controls appear only for multiple HLS
+and searchable category filters, compact channel rows, and a shared scrolling time ruler.
+Channel logos and names stay visible while browsing up to 48 channels per page. Player quality controls appear only for multiple HLS
 levels, captions only when tracks exist, and the guide panel only with current/upcoming data. Navigation lives in a compact left menu.
 Searchable categories are available in Live TV, Movies, and Series.
 Live TV has category counts, search, favorites,
@@ -48,6 +49,11 @@ cached locally per source and restored on startup. Background refresh checks fav
 then recently watched channels, then the rest of the library. Only valid current/upcoming
 schedules appear in the guide, with times converted to the computer timezone. Now & Next
 is a single horizontally scrolling row. A separate XMLTV URL can also be configured.
+
+The player’s **Open in browser** control opens an available HLS URL in the default browser.
+For Xtream live TS streams, it uses the corresponding `.m3u8` URL. In-app playback stops
+first to avoid overlapping provider connections. Browser playback depends on HLS support.
+The app and installer use a transparent teal play logo, with icons sized for each platform.
 
 Development checks: `npx react-scripts test --watchAll=false --runInBand` and `npm run react-build`.
 

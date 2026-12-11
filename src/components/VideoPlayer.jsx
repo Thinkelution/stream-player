@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import HLS from 'hls.js';
-import { knownStreamFormat, detectStreamFormat } from '../streamFormat';
+import { knownStreamFormat, detectStreamFormat, browserHlsUrl } from '../streamFormat';
 import usePictureInPicture from './usePictureInPicture';
 import Icon from './Icon';
 import useWatchProgress from './useWatchProgress';
@@ -130,6 +130,23 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
     setControlsVisible(true);
     if (manual) setIsStopped(true);
   }, [destroyHls, resetVideoElement, saveWatchProgress]);
+
+  const browserUrl = browserHlsUrl(channel);
+  const openInBrowser = async () => {
+    if (!browserUrl) return;
+    // Release the provider connection before handing playback to another app.
+    stopStream();
+    try {
+      if (window.electronAPI?.openStreamInBrowser) {
+        if (!await window.electronAPI.openStreamInBrowser(browserUrl)) throw new Error('Browser launch failed');
+      } else {
+        window.open(browserUrl, '_blank', 'noopener,noreferrer');
+      }
+    } catch {
+      setIsStopped(false);
+      setPlaybackError('Could not open the system browser. Retry playback here or try opening the browser again.');
+    }
+  };
 
   const markPlaybackStarted = useCallback((sessionId) => {
     if (!isActiveSession(sessionId) || stoppedRef.current) return;
@@ -722,6 +739,7 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
             </div>
           )}
           <div className="control-right">
+            {browserUrl && <button type="button" className="icon-control" onClick={openInBrowser} title="Open in browser (HLS)" aria-label="Open in browser"><Icon name="external" /></button>}
             {levels.length > 1 && <select className="control-select" value={selectedLevel} onChange={changeLevel} title="Bitrate / quality" aria-label="Bitrate / quality">
               <option value={-1}>Auto</option>
               {levels.map((level, index) => (

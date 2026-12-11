@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('electronAPI', {
   platform: process.platform,
+  openStreamInBrowser: url => ipcRenderer.invoke('open-stream-in-browser', url),
   probeStream: (url) => ipcRenderer.invoke('probe-stream', url),
   windowAction: (action) => ipcRenderer.invoke('window-action', action),
   setFullscreen: (enabled) => ipcRenderer.invoke('set-fullscreen', enabled),
