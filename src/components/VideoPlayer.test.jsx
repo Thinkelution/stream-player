@@ -38,7 +38,7 @@ beforeEach(() => {
   jest.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {});
   container = document.createElement('div'); document.body.appendChild(container); root = createRoot(container);
 });
-afterEach(() => { act(() => root.unmount()); container.remove(); jest.restoreAllMocks(); });
+afterEach(() => { act(() => root.unmount()); container.remove(); jest.restoreAllMocks(); delete window.electronAPI; });
 test('metadata refresh keeps playback alive; changing URL tears down the old stream', () => {
   render(); const first = HLS.instances[0];
   render({ channel: { ...channel, logo: 'new.png' } });
@@ -81,6 +81,37 @@ test('TS uses a transport engine and releases it on source change', async () => 
   expect(HLS).not.toHaveBeenCalled();
   expect(transport.load).toHaveBeenCalledTimes(1);
   render(); expect(transport.destroy).toHaveBeenCalledTimes(1);
+});
+
+test('unsupported VOD audio uses local conversion and seeks on the original timeline', async () => {
+  window.electronAPI = {
+    prepareVodAudio: jest.fn().mockResolvedValue({ url: 'http://127.0.0.1:1234/token/video.mp4', duration: 600 }),
+    stopVodAudio: jest.fn(),
+  };
+  const onWatchProgress = jest.fn();
+  await act(async () => root.render(<VideoPlayer channel={{ ...channel, url: 'https://example.test/movie.mp4', contentType: 'movie', resumeAt: 120 }} onWatchProgress={onWatchProgress} />));
+  const video = container.querySelector('video');
+  expect(video.src).toContain('start=120');
+  Object.defineProperty(video, 'duration', { configurable: true, value: Infinity });
+  Object.defineProperty(video, 'readyState', { configurable: true, value: 4 });
+  act(() => { video.dispatchEvent(new Event('loadedmetadata')); video.dispatchEvent(new Event('canplay')); });
+  video.currentTime = 5;
+  act(() => video.dispatchEvent(new Event('pause')));
+  expect(onWatchProgress).toHaveBeenLastCalledWith(expect.any(Object), 125, 600, false);
+  act(() => Simulate.change(container.querySelector('[aria-label="Seek video"]'), { target: { value: '300' } }));
+  expect(video.src).toContain('start=300');
+  expect(container.querySelector('[aria-label="Seek video"]').max).toBe('600');
+  act(() => container.querySelector('[aria-label="Stop stream"]').click());
+  expect(window.electronAPI.stopVodAudio).toHaveBeenCalled();
+});
+
+test('a late VOD preparation cannot restart a stopped stream', async () => {
+  let resolve;
+  window.electronAPI = { prepareVodAudio: jest.fn(() => new Promise(done => { resolve = done; })), stopVodAudio: jest.fn() };
+  await act(async () => root.render(<VideoPlayer channel={{ ...channel, url: 'https://example.test/movie.mp4', contentType: 'movie' }} />));
+  act(() => container.querySelector('[aria-label="Stop stream"]').click());
+  await act(async () => resolve({ url: 'http://127.0.0.1:1234/token/video.mp4', duration: 600 }));
+  expect(container.querySelector('video').getAttribute('src')).toBeNull();
 });
 
 test('VOD timeline expands, supports keyboard changes, and clamps skip controls', () => {

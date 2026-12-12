@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef } from 'react';
+import { mediaPosition, mediaDuration, seekMedia } from './mediaClock';
 
-export default function useWatchProgress(videoRef, channel, onProgress, reloadNonce) {
+export default function useWatchProgress(videoRef, channel, onProgress, reloadNonce, clockRef) {
   const lastPosition = useRef(null);
   const flush = useRef(() => {});
   const callback = useRef(onProgress);
@@ -18,18 +19,21 @@ export default function useWatchProgress(videoRef, channel, onProgress, reloadNo
     let resumed = false;
     let lastSave = 0;
     const restore = () => {
-      if (resumed || !Number.isFinite(video.duration) || video.duration <= 0) return;
+      const duration = mediaDuration(video, clockRef?.current);
+      if (resumed || duration <= 0) return;
       const position = Number(resumeAt) || 0;
-      if (position > 0 && position < video.duration - 1) {
-        try { video.currentTime = position; } catch { return; }
+      if (position > 0 && position < duration - 1 && Math.abs(mediaPosition(video, clockRef?.current) - position) > 1) {
+        try { seekMedia(video, clockRef?.current, position); } catch { return; }
       }
       resumed = true;
     };
     const save = () => {
-      if (!resumed || video.readyState < 1) return;
-      const finished = video.ended || (video.currentTime / video.duration >= .95 && video.duration - video.currentTime <= 30);
-      if (Number.isFinite(video.currentTime) && Number.isFinite(video.duration) && video.duration > 0) lastPosition.current = { url, token, position: finished ? 0 : video.currentTime };
-      callback.current?.(item, video.currentTime, video.duration, video.ended);
+      if (!resumed || video.readyState < 1 || clockRef?.current?.loading) return;
+      const position = mediaPosition(video, clockRef?.current);
+      const duration = mediaDuration(video, clockRef?.current);
+      const finished = video.ended || (position / duration >= .95 && duration - position <= 30);
+      if (duration > 0) lastPosition.current = { url, token, position: finished ? 0 : position };
+      callback.current?.(item, position, duration, video.ended);
       lastSave = Date.now();
     };
     flush.current = save;
@@ -57,6 +61,6 @@ export default function useWatchProgress(videoRef, channel, onProgress, reloadNo
       window.removeEventListener('beforeunload', save);
       document.removeEventListener('visibilitychange', visibility);
     };
-  }, [videoRef, url, type, token, reloadNonce]);
+  }, [videoRef, url, type, token, reloadNonce, clockRef]);
   return useCallback(() => flush.current(), []);
 }

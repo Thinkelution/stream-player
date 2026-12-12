@@ -2,6 +2,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('electronAPI', {
   platform: process.platform,
+  prepareVodAudio: (id, url, supported) => ipcRenderer.invoke('prepare-vod-audio', id, url, supported),
+  stopVodAudio: id => ipcRenderer.invoke('stop-vod-audio', id),
   openStreamInBrowser: url => ipcRenderer.invoke('open-stream-in-browser', url),
   probeStream: (url) => ipcRenderer.invoke('probe-stream', url),
   windowAction: (action) => ipcRenderer.invoke('window-action', action),

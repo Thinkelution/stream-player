@@ -4,6 +4,7 @@ import { knownStreamFormat, detectStreamFormat, browserHlsUrl } from '../streamF
 import usePictureInPicture from './usePictureInPicture';
 import Icon from './Icon';
 import useWatchProgress from './useWatchProgress';
+import { mediaPosition, mediaDuration, seekMedia } from './mediaClock';
 
 const PLAYBACK_START_TIMEOUT_MS = 30000;
 const BUFFERING_STALL_RECOVERY_MS = 12000;
@@ -20,6 +21,8 @@ const formatMediaTime = (seconds) => {
 
 function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress, channels = [], channelListLabel = 'Channels', fullscreenPrograms = [], getCurrentProgram, selectedChannel, onSelectChannel, isFavorite, onToggleFavorite, getChannelKey }) {
   const videoRef = useRef(null);
+  const mediaClockRef = useRef(null);
+  const audioSessionRef = useRef(null);
   const playbackCallbackRef = useRef(onPlaybackStarted);
   const channelRef = useRef(channel);
   const recordedSessionRef = useRef(null);
@@ -69,7 +72,7 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [channelDrawerVisible, setChannelDrawerVisible] = useState(false);
 
-  const saveWatchProgress = useWatchProgress(videoRef, channel, onWatchProgress, reloadNonce);
+  const saveWatchProgress = useWatchProgress(videoRef, channel, onWatchProgress, reloadNonce, mediaClockRef);
 
   const pip = usePictureInPicture(videoRef, streamUrl, isFullscreen, isStopped);
 
@@ -111,6 +114,8 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
 
   const stopStream = useCallback((manual = true) => {
     saveWatchProgress();
+    if (audioSessionRef.current) window.electronAPI?.stopVodAudio?.(audioSessionRef.current);
+    audioSessionRef.current = null;
     streamSessionRef.current += 1;
     stoppedRef.current = manual;
     window.clearTimeout(startTimerRef.current);
@@ -118,6 +123,7 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
     transportRef.current?.destroy();
     transportRef.current = null;
     resetVideoElement();
+    mediaClockRef.current = null;
     setIsBuffering(false);
     setHasPlaybackStarted(false);
     setBufferingSince(null);
@@ -390,12 +396,59 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
     }
 
     if (streamFormat === 'native' || video.canPlayType('application/vnd.apple.mpegurl')) {
-      video.src = url;
-      video.play().catch(() => reportPlaybackError(sessionId, 'Playback could not start. Press Play to try again.'));
+      const audioId = window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      audioSessionRef.current = audioId;
+      const play = () => video.play().catch(error => {
+        if (error.name !== 'AbortError') reportPlaybackError(sessionId, 'Playback could not start. Press Play to try again.');
+      });
+      const ready = () => {
+        if (mediaClockRef.current) {
+          mediaClockRef.current.loading = false;
+          if (mediaClockRef.current.stayPaused) {
+            mediaClockRef.current.stayPaused = false;
+            video.pause();
+          }
+        }
+      };
+      video.addEventListener('canplay', ready);
+      const prepare = async () => {
+        let compatible;
+        if (['movie', 'series'].includes(contentType) && window.electronAPI?.prepareVodAudio) {
+          const supported = [['ac3', 'ac-3'], ['eac3', 'ec-3'], ['dts', 'dtsc'], ['truehd', 'mlpa']]
+            .filter(([, codec]) => video.canPlayType(`audio/mp4; codecs="${codec}"`)).map(([codec]) => codec);
+          compatible = await window.electronAPI.prepareVodAudio(audioId, url, supported);
+        }
+        if (!isActiveSession(sessionId)) {
+          window.electronAPI?.stopVodAudio?.(audioId);
+          return;
+        }
+        if (compatible) {
+          const clock = { duration: compatible.duration, offset: 0, loading: true };
+          clock.seek = position => {
+            const paused = video.paused && video.readyState > 0;
+            clock.loading = true;
+            clock.stayPaused = paused;
+            video.pause();
+            clock.offset = Math.max(0, Math.min(clock.duration - .1, Number(position) || 0));
+            video.src = `${compatible.url}?start=${clock.offset}`;
+            setCurrentTime(clock.offset);
+            setDuration(clock.duration);
+            startBuffering();
+            if (!paused) play();
+          };
+          mediaClockRef.current = clock;
+          clock.seek(channelRef.current?.resumeAt || 0);
+        } else { video.src = url; play(); }
+      };
+      prepare().catch(() => reportPlaybackError(sessionId, 'Unable to prepare audio for this title. Retry playback.'));
 
       return () => {
         if (isActiveSession(sessionId)) streamSessionRef.current += 1;
         window.clearTimeout(startTimerRef.current);
+        window.electronAPI?.stopVodAudio?.(audioId);
+        if (audioSessionRef.current === audioId) audioSessionRef.current = null;
+        mediaClockRef.current = null;
+        video.removeEventListener('canplay', ready);
         video.pause();
         video.removeAttribute('src');
         video.load();
@@ -490,21 +543,21 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
   const updateVodTime = () => {
     const video = videoRef.current;
     if (!video || !isVod) return;
-    if (!isSeeking) setCurrentTime(Number.isFinite(video.currentTime) ? video.currentTime : 0);
-    setDuration(Number.isFinite(video.duration) ? video.duration : 0);
+    if (!isSeeking) setCurrentTime(mediaPosition(video, mediaClockRef.current));
+    setDuration(mediaDuration(video, mediaClockRef.current));
   };
 
   const changeSeek = (event) => {
     const nextTime = Number(event.target.value);
     setCurrentTime(nextTime);
-    if (!isSeeking && videoRef.current) videoRef.current.currentTime = nextTime;
+    if (!isSeeking && videoRef.current) seekMedia(videoRef.current, mediaClockRef.current, nextTime);
   };
 
   const commitSeek = (event) => {
     const nextTime = Number(event.target.value);
     const video = videoRef.current;
     if (video && Number.isFinite(nextTime)) {
-      video.currentTime = nextTime;
+      seekMedia(video, mediaClockRef.current, nextTime);
       setCurrentTime(nextTime);
     }
     setIsSeeking(false);
@@ -514,8 +567,8 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
   const skipTime = (seconds) => {
     const video = videoRef.current;
     if (!video || !duration) return;
-    video.currentTime = Math.max(0, Math.min(duration, video.currentTime + seconds));
-    setCurrentTime(video.currentTime);
+    seekMedia(video, mediaClockRef.current, Math.max(0, Math.min(duration, mediaPosition(video, mediaClockRef.current) + seconds)));
+    setCurrentTime(mediaPosition(video, mediaClockRef.current));
     showControlsTemporarily();
   };
   const updateBufferedTime = () => {
@@ -523,10 +576,10 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
     if (!isVod || !video) return;
     for (let i = 0; i < video.buffered.length; i += 1) {
       if (video.buffered.start(i) <= video.currentTime && video.buffered.end(i) >= video.currentTime) {
-        setBufferedTime(video.buffered.end(i)); return;
+        setBufferedTime(video.buffered.end(i) + (mediaClockRef.current?.offset || 0)); return;
       }
     }
-    setBufferedTime(video.currentTime);
+    setBufferedTime(mediaPosition(video, mediaClockRef.current));
   };
 
   const changeLevel = (event) => {
@@ -714,7 +767,7 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
                 <input type="range" min="0" max={duration || 0} step="1" value={Math.min(currentTime, duration || currentTime || 0)}
                   onPointerDown={event => { setIsSeeking(true); event.currentTarget.setPointerCapture?.(event.pointerId); }}
                   onChange={changeSeek} onPointerUp={commitSeek}
-                  onPointerCancel={() => { setIsSeeking(false); setCurrentTime(videoRef.current?.currentTime || 0); }}
+                  onPointerCancel={() => { setIsSeeking(false); setCurrentTime(mediaPosition(videoRef.current, mediaClockRef.current)); }}
                   aria-label="Seek video" aria-valuetext={`${formatMediaTime(currentTime)} of ${formatMediaTime(duration)}`} disabled={!duration} />
               </div>
               <div className="timeline-times"><span>{formatMediaTime(currentTime)} <small>/ {formatMediaTime(duration)}</small></span><span>−{formatMediaTime(Math.max(0, duration - currentTime))} remaining</span></div>

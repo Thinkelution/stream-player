@@ -4,6 +4,9 @@ const { createHash } = require('crypto');
 const fs = require('fs/promises');
 const isDev = require('electron-is-dev');
 const axios = require('axios');
+const { createVodAudio } = require('./vod-audio.cjs');
+const vodAudio = createVodAudio(require('ffmpeg-static').replace('app.asar', 'app.asar.unpacked'));
+app.on('before-quit', () => vodAudio.close());
 
 const PLAYLIST_TIMEOUT_MS = 60000;
 const EPG_TIMEOUT_MS = 20000;
@@ -88,6 +91,10 @@ const createWindow = () => {
   if (process.platform !== 'darwin') mainWindow.setMenu(null);
   mainWindow.loadURL(startUrl);
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('render-process-gone', () => vodAudio.close());
+  mainWindow.webContents.on('did-start-navigation', (_event, _url, inPlace, isMainFrame) => {
+    if (isMainFrame && !inPlace) vodAudio.close();
+  });
   mainWindow.on('enter-full-screen', notifyFullscreen);
   mainWindow.on('leave-full-screen', notifyFullscreen);
   mainWindow.webContents.on('before-input-event', (event, input) => {
@@ -99,6 +106,7 @@ const createWindow = () => {
   });
 
   mainWindow.on('closed', () => {
+    vodAudio.close();
     mainWindow = null;
     windowsFullscreen = false;
     windowedState = null;
@@ -190,6 +198,15 @@ ipcMain.handle('open-stream-in-browser', async (event, value) => {
     await shell.openExternal(url.href);
     return true;
   } catch { return false; }
+});
+
+ipcMain.handle('prepare-vod-audio', async (event, id, url, supported) => {
+  if (event.sender !== mainWindow?.webContents) return null;
+  try { return await vodAudio.prepare(id, url, Array.isArray(supported) ? supported : []); }
+  catch { throw new Error('Unable to prepare compatible audio. Please retry playback.'); }
+});
+ipcMain.handle('stop-vod-audio', (event, id) => {
+  if (event.sender === mainWindow?.webContents) vodAudio.stop(id);
 });
 
 ipcMain.handle('set-fullscreen', (event, enabled) => {
