@@ -1,6 +1,6 @@
 {
   "name": "stream-player",
-  "version": "0.1.28",
+  "version": "0.1.29",
   "description": "OpenStreamPlayer IPTV player with M3U, Xtream, favorites, and EPG support",
   "main": "public/electron.js",
   "homepage": "./",
@@ -63,7 +63,9 @@
     "directories": {
       "buildResources": "assets"
     },
-    "asarUnpack": ["node_modules/ffmpeg-static/**"],
+    "asarUnpack": [
+      "node_modules/ffmpeg-static/**"
+    ],
     "mac": {
       "sign": "scripts/sign-macos.cjs",
       "target": [
