@@ -3,6 +3,10 @@ name: Build desktop releases
 on:
   workflow_dispatch:
     inputs:
+      linux_only:
+        description: Rebuild just the Linux packages
+        type: boolean
+        default: false
       release_tag:
         description: 'Existing release tag to rebuild and publish (leave blank for artifacts only)'
         required: false
@@ -16,29 +20,19 @@ permissions:
 
 jobs:
   build:
-    name: Build ${{ matrix.name }}
+    name: Build ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: macOS Apple Silicon
-            os: macos-26
-            command: npm run build-mac
-            artifacts: |
-              dist/OpenStreamPlayer-*-arm64.dmg
-              dist/OpenStreamPlayer-*-arm64-mac.zip
-          - name: Windows
-            os: windows-latest
-            command: npm run build-win
-            artifacts: |
-              dist/*.exe
-          - name: Linux
-            os: ubuntu-latest
-            command: npm run build-linux
-            artifacts: |
-              dist/*.AppImage
-              dist/*.deb
+        os: ${{ fromJSON(inputs.linux_only && '["ubuntu-latest"]' || '["macos-26","windows-latest","ubuntu-latest"]') }}
+    env:
+      ARTIFACTS: |
+        dist/OpenStreamPlayer-*-arm64.dmg
+        dist/OpenStreamPlayer-*-arm64-mac.zip
+        dist/*.exe
+        dist/*.AppImage
+        dist/*.deb
 
     steps:
       - name: Check out source
@@ -61,11 +55,25 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # The default Linux binary fails to decode MPEG-TS in the live audio test.
+      - name: Install verified Linux x64 FFmpeg with MPEG-TS support
+        if: runner.os == 'Linux'
+        run: |
+          archive=$(npm pack --silent --ignore-scripts @seankit/ffmpeg-linux-x64@9.0.2)
+          echo "4095aed36bc90d2017afc671f61379b6c9f7a2c8013e05f89c4426ecf6eac5b9  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" package/bin/ffmpeg package/LICENSE package/README.md package/BUILDINFO.json
+          dest=node_modules/ffmpeg-static
+          install -m 755 "$RUNNER_TEMP/package/bin/ffmpeg" "$dest/ffmpeg"
+          cp "$RUNNER_TEMP/package/LICENSE" "$dest/ffmpeg.LICENSE"
+          cp "$RUNNER_TEMP/package/README.md" "$dest/ffmpeg.README"
+          cp "$RUNNER_TEMP/package/BUILDINFO.json" "$dest/"
+          cp "$RUNNER_TEMP/package/README.md" assets/THIRD-PARTY-NOTICES.md
+
       - name: Test audio converter
         run: npm run test:vod-audio
 
       - name: Package desktop app
-        run: ${{ matrix.command }}
+        run: npm run ${{ runner.os == 'Linux' && 'build-linux' || runner.os == 'Windows' && 'build-win' || 'build-mac' }}
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -74,7 +82,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: openstreamplayer-${{ runner.os }}
-          path: ${{ matrix.artifacts }}
+          path: ${{ env.ARTIFACTS }}
           if-no-files-found: error
           retention-days: 14
 
@@ -83,5 +91,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
-          files: ${{ matrix.artifacts }}
+          files: ${{ env.ARTIFACTS }}
           fail_on_unmatched_files: true
