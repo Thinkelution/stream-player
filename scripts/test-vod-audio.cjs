@@ -49,6 +49,15 @@ test('converts AC3, bypasses supported audio, seeks, and closes its endpoint', a
     }
     service.stop('convert');
     assert.equal((await fetch(info.url)).status, 404);
+    const live = await service.prepare('live', url, [], true);
+    const liveResponse = await fetch(live.url);
+    assert.equal(liveResponse.headers.get('content-type'), 'video/mp2t');
+    const ts = Buffer.from(await liveResponse.arrayBuffer());
+    const decoded = execFileSync(ffmpeg, ['-v', 'error', '-c:a', 'aac', '-i', 'pipe:0',
+      '-map', '0:a:0', '-f', 's16le', '-'], { input: ts, windowsHide: true });
+    assert.ok(decoded.some(byte => byte !== 0));
+    service.stop('live');
+    assert.equal((await fetch(live.url)).status, 404);
     const cancelled = service.prepare('cancelled', url);
     service.stop('cancelled');
     assert.equal(await cancelled, null);

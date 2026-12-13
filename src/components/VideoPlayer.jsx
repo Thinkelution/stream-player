@@ -23,6 +23,8 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
   const videoRef = useRef(null);
   const mediaClockRef = useRef(null);
   const audioSessionRef = useRef(null);
+  const liveRecoveryRef = useRef(null);
+  const bypassRecoveryRef = useRef(null);
   const playbackCallbackRef = useRef(onPlaybackStarted);
   const channelRef = useRef(channel);
   const recordedSessionRef = useRef(null);
@@ -168,6 +170,7 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
 
   const reportPlaybackError = useCallback((sessionId, message) => {
     if (!isActiveSession(sessionId)) return;
+    if (liveRecoveryRef.current?.(message)) return;
 
     window.clearTimeout(startTimerRef.current);
     setPlaybackError(message);
@@ -286,6 +289,94 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
       );
     }, PLAYBACK_START_TIMEOUT_MS);
 
+    const live = !['movie', 'series'].includes(contentType);
+    let transport;
+    let recoveryId;
+    let recovering = false;
+    const loadTransport = async (source, type) => {
+      const { default: mpegts } = await import('mpegts.js');
+      if (!isActiveSession(sessionId) || (recovering && source === url)) return;
+      if (!mpegts.isSupported()) throw new Error('Transport unavailable');
+      mpegts.LoggingControl.enableAll = false;
+      const player = mpegts.createPlayer({ type, url: source, isLive: live }, {
+        enableWorker: true, autoCleanupSourceBuffer: true,
+        autoCleanupMaxBackwardDuration: 30, autoCleanupMinBackwardDuration: 15,
+      });
+      transport = player;
+      transportRef.current = player;
+      player.on(mpegts.Events.ERROR, () => {
+        if (!isActiveSession(sessionId) || transportRef.current !== player) return;
+        reportPlaybackError(sessionId, 'Unable to play this transport stream. Retry or choose another channel.');
+      });
+      player.attachMediaElement(video);
+      player.load();
+      player.play()?.catch(() => {
+        if (transportRef.current === player) reportPlaybackError(sessionId, 'Playback could not start. Press Play to try again.');
+      });
+    };
+    const releaseTransport = () => {
+      if (transport && transportRef.current === transport) {
+        transportRef.current = null;
+        transport.destroy();
+      }
+    };
+    const checkSilent = () => {
+      if (video.webkitAudioDecodedByteCount > 0) liveRecoveryRef.current = null;
+      else if (video.webkitAudioDecodedByteCount === 0 && video.currentTime > 3 && !video.paused) {
+        liveRecoveryRef.current?.('No playable audio track was found on this channel.');
+      }
+    };
+    const bypass = bypassRecoveryRef.current === url;
+    bypassRecoveryRef.current = null;
+    if (!bypass && live && ['mpegts', 'hls'].includes(streamFormat) && window.electronAPI?.prepareLiveAudio) {
+      video.addEventListener('timeupdate', checkSilent);
+      liveRecoveryRef.current = (message, retryOriginal = false) => {
+        if (recovering || !isActiveSession(sessionId)) return true;
+        const videoWasPlaying = video.currentTime > 0;
+        recovering = true;
+        window.clearTimeout(startTimerRef.current);
+        // Release the original connection before probing single-stream providers.
+        releaseTransport();
+        destroyHls();
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+        setPlaybackError(null);
+        startBuffering();
+        recoveryId = window.crypto?.randomUUID?.() || `${Date.now()}-${sessionId}`;
+        audioSessionRef.current = recoveryId;
+        window.electronAPI.prepareLiveAudio(recoveryId, url).then(result => {
+          if (!isActiveSession(sessionId)) return;
+          liveRecoveryRef.current = null;
+          if (!result) {
+            // A silent camera or a failed probe should still be viewable.
+            if (videoWasPlaying || retryOriginal) {
+              bypassRecoveryRef.current = url;
+              setReloadNonce(n => n + 1);
+              return;
+            }
+            reportPlaybackError(sessionId, message);
+            return;
+          }
+          startTimerRef.current = window.setTimeout(() => reportPlaybackError(sessionId, message), PLAYBACK_START_TIMEOUT_MS);
+          return loadTransport(result.url, 'mpegts');
+        }).catch(() => {
+          if (!isActiveSession(sessionId)) return;
+          liveRecoveryRef.current = null;
+          reportPlaybackError(sessionId, message);
+        });
+        return true;
+      };
+    }
+    const cleanupLive = () => {
+      liveRecoveryRef.current = null;
+      video.removeEventListener('timeupdate', checkSilent);
+      if (recoveryId && audioSessionRef.current === recoveryId) {
+        window.electronAPI.stopVodAudio(recoveryId);
+        audioSessionRef.current = null;
+      }
+      releaseTransport();
+    };
     const shouldUseHls = HLS.isSupported() && streamFormat === 'hls';
 
     if (shouldUseHls) {
@@ -308,15 +399,24 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
         fragLoadingRetryDelay: 1000,
       });
       hlsRef.current = hls;
+      let audioCheckTimer;
+      if (liveRecoveryRef.current) {
+        // Some HLS feeds never emit a usable fragment or a fatal error.
+        audioCheckTimer = window.setTimeout(() => {
+          if (isActiveSession(sessionId) && !recovering && video.readyState < 2 && !video.currentTime) {
+            liveRecoveryRef.current?.('The channel did not start.', true);
+          }
+        }, 10000);
+      }
       hls.loadSource(url);
       hls.attachMedia(video);
 
       hls.on(HLS.Events.MANIFEST_PARSED, () => {
-        if (!isActiveSession(sessionId)) return;
+        if (!isActiveSession(sessionId) || recovering) return;
 
         setLevels(hls.levels || []);
         setCaptions(hls.subtitleTracks || []);
-        video.play().catch(() => reportPlaybackError(sessionId, 'Playback could not start. Press Play to try again.'));
+        video.play().catch(() => { if (!recovering) reportPlaybackError(sessionId, 'Playback could not start. Press Play to try again.'); });
       });
 
       hls.on(HLS.Events.SUBTITLE_TRACKS_UPDATED, () => {
@@ -325,7 +425,7 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
       });
 
       hls.on(HLS.Events.ERROR, (event, data) => {
-        if (!isActiveSession(sessionId)) return;
+        if (!isActiveSession(sessionId) || recovering) return;
 
         console.warn('Playback diagnostic:', data.type, data.details);
         if (!data.fatal) return;
@@ -355,6 +455,8 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
         if (isActiveSession(sessionId)) streamSessionRef.current += 1;
         window.clearTimeout(startTimerRef.current);
         destroyHls(hls);
+        window.clearTimeout(audioCheckTimer);
+        cleanupLive();
         video.pause();
         video.removeAttribute('src');
         video.load();
@@ -362,35 +464,11 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
     }
 
     if (streamFormat === 'mpegts' || streamFormat === 'flv') {
-      let transport;
-      import('mpegts.js').then(({ default: mpegts }) => {
-        if (!isActiveSession(sessionId)) return;
-        if (!mpegts.isSupported()) {
-          reportPlaybackError(sessionId, 'Transport stream playback is unavailable on this device.');
-          return;
-        }
-        mpegts.LoggingControl.enableAll = false;
-        transport = mpegts.createPlayer({ type: streamFormat, url, isLive: !['movie', 'series'].includes(contentType) }, {
-          enableWorker: true, autoCleanupSourceBuffer: true,
-          autoCleanupMaxBackwardDuration: 30, autoCleanupMinBackwardDuration: 15,
-        });
-        transportRef.current = transport;
-        transport.on(mpegts.Events.ERROR, () => {
-          if (!isActiveSession(sessionId)) return;
-          transport.unload();
-          reportPlaybackError(sessionId, 'Unable to play this transport stream. Retry or choose another channel.');
-        });
-        transport.attachMediaElement(video);
-        transport.load();
-        transport.play()?.catch(() => reportPlaybackError(sessionId, 'Playback could not start. Press Play to try again.'));
-      }).catch(() => reportPlaybackError(sessionId, 'Unable to initialize transport stream playback.'));
+      loadTransport(url, streamFormat).catch(() => reportPlaybackError(sessionId, 'Unable to initialize transport stream playback.'));
       return () => {
         if (isActiveSession(sessionId)) streamSessionRef.current += 1;
         window.clearTimeout(startTimerRef.current);
-        if (transportRef.current === transport && transport) {
-          transport.destroy();
-          transportRef.current = null;
-        }
+        cleanupLive();
         video.pause(); video.removeAttribute('src'); video.load();
       };
     }
@@ -447,6 +525,7 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
         window.clearTimeout(startTimerRef.current);
         window.electronAPI?.stopVodAudio?.(audioId);
         if (audioSessionRef.current === audioId) audioSessionRef.current = null;
+        cleanupLive();
         mediaClockRef.current = null;
         video.removeEventListener('canplay', ready);
         video.pause();

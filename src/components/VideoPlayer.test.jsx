@@ -83,6 +83,26 @@ test('TS uses a transport engine and releases it on source change', async () => 
   render(); expect(transport.destroy).toHaveBeenCalledTimes(1);
 });
 
+test('live audio fallback releases the original stream and closes on channel change', async () => {
+  const handlers = {};
+  const original = { on: (event, fn) => { handlers[event] = fn; }, attachMediaElement: jest.fn(), load: jest.fn(), play: jest.fn(), destroy: jest.fn() };
+  const converted = { ...original, destroy: jest.fn() };
+  mpegts.createPlayer.mockReturnValueOnce(original).mockReturnValueOnce(converted);
+  const url = 'https://example.test/channel.ts';
+  const local = 'http://127.0.0.1:1234/token/live.ts';
+  window.electronAPI = { prepareLiveAudio: jest.fn(async () => {
+    expect(original.destroy).toHaveBeenCalled();
+    return { url: local };
+  }), stopVodAudio: jest.fn() };
+  await act(async () => root.render(<VideoPlayer channel={{ ...channel, contentType: 'live', url }} />));
+  expect(window.electronAPI.prepareLiveAudio).not.toHaveBeenCalled();
+  await act(async () => handlers.error());
+  expect(mpegts.createPlayer).toHaveBeenLastCalledWith({ type: 'mpegts', url: local, isLive: true }, expect.any(Object));
+  render();
+  expect(converted.destroy).toHaveBeenCalledTimes(1);
+  expect(window.electronAPI.stopVodAudio).toHaveBeenCalledWith(window.electronAPI.prepareLiveAudio.mock.calls[0][0]);
+});
+
 test('unsupported VOD audio uses local conversion and seeks on the original timeline', async () => {
   window.electronAPI = {
     prepareVodAudio: jest.fn().mockResolvedValue({ url: 'http://127.0.0.1:1234/token/video.mp4', duration: 600 }),

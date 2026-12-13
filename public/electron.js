@@ -200,6 +200,11 @@ ipcMain.handle('open-stream-in-browser', async (event, value) => {
   } catch { return false; }
 });
 
+ipcMain.handle('prepare-live-audio', async (event, id, url) => {
+  if (event.sender !== mainWindow?.webContents) return null;
+  try { return await vodAudio.prepare(id, url, [], true); }
+  catch { throw new Error('Unable to prepare live audio.'); }
+});
 ipcMain.handle('prepare-vod-audio', async (event, id, url, supported) => {
   if (event.sender !== mainWindow?.webContents) return null;
   try { return await vodAudio.prepare(id, url, Array.isArray(supported) ? supported : []); }
