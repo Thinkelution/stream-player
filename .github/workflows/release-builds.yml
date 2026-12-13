@@ -26,13 +26,6 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(inputs.linux_only && '["ubuntu-latest"]' || '["macos-26","windows-latest","ubuntu-latest"]') }}
-    env:
-      ARTIFACTS: |
-        dist/OpenStreamPlayer-*-arm64.dmg
-        dist/OpenStreamPlayer-*-arm64-mac.zip
-        dist/*.exe
-        dist/*.AppImage
-        dist/*.deb
 
     steps:
       - name: Check out source
@@ -78,11 +71,28 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Select release packages
+        id: packages
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) files=(dist/*.AppImage dist/*.deb) ;;
+            macOS) files=(dist/OpenStreamPlayer-*-arm64.dmg dist/OpenStreamPlayer-*-arm64-mac.zip) ;;
+            Windows) files=(dist/*.exe) ;;
+            *) exit 1 ;;
+          esac
+          for file in "${files[@]}"; do test -s "$file"; done
+          {
+            echo 'paths<<EOF'
+            printf '%s\n' "${files[@]}"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: openstreamplayer-${{ runner.os }}
-          path: ${{ env.ARTIFACTS }}
+          path: ${{ steps.packages.outputs.paths }}
           if-no-files-found: error
           retention-days: 14
 
@@ -91,5 +101,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
-          files: ${{ env.ARTIFACTS }}
+          files: ${{ steps.packages.outputs.paths }}
           fail_on_unmatched_files: true
