@@ -3,6 +3,10 @@ name: Build desktop releases
 on:
   workflow_dispatch:
     inputs:
+      alternate_macos:
+        description: Use macOS 15 when macOS 26 runners are unavailable
+        type: boolean
+        default: false
       linux_only:
         description: Rebuild just the Linux packages
         type: boolean
@@ -25,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.linux_only && '["ubuntu-latest"]' || '["macos-26","windows-latest","ubuntu-latest"]') }}
+        os: ${{ fromJSON(inputs.linux_only && '["ubuntu-latest"]' || inputs.alternate_macos && '["macos-15","windows-latest","ubuntu-latest"]' || '["macos-26","windows-latest","ubuntu-latest"]') }}
 
     steps:
       - name: Check out source
