@@ -17,6 +17,17 @@ function createVodAudio(ffmpegPath) {
   const probes = new Map();
   const cache = new Map();
   const pending = new Map();
+  const closing = new Map();
+  function terminate(child) {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    if (closing.has(child)) return;
+    const done = new Promise(resolve => child.once('close', () => {
+      closing.delete(child);
+      resolve();
+    }));
+    closing.set(child, done);
+    child.kill();
+  }
   let server;
   let listening;
   const inputArgs = url => ['-nostdin', '-hide_banner', '-rw_timeout', '15000000',
@@ -24,9 +35,10 @@ function createVodAudio(ffmpegPath) {
   function stop(id) {
     pending.delete(id);
     const probe = probes.get(id);
-    if (probe) { probe.kill(); probes.delete(id); }
+    if (probe) { terminate(probe); probes.delete(id); }
     const session = sessions.get(id);
-    if (session) { session.child?.kill(); session.response?.destroy(); sessions.delete(id); }
+    if (session) { terminate(session.child); session.response?.destroy(); sessions.delete(id); }
+    return Promise.all([...closing.values()]);
   }
   function probe(id, url, live) {
     if (!live && cache.has(url)) return Promise.resolve(cache.get(url));
@@ -62,7 +74,7 @@ function createVodAudio(ffmpegPath) {
       if (!session || req.method !== 'GET') { res.writeHead(404); res.end(); return; }
       const start = Number(request.searchParams.get('start') || 0);
       if (!Number.isFinite(start) || start < 0 || (session.live ? start !== 0 : start >= session.duration)) { res.writeHead(400); res.end(); return; }
-      session.child?.kill();
+      terminate(session.child);
       session.response?.destroy();
       const args = inputArgs(session.url);
       // Input seeking avoids reading the entire file when resuming or skipping.
@@ -82,7 +94,7 @@ function createVodAudio(ffmpegPath) {
       child.on('error', () => res.destroy());
       child.on('close', code => { if (code && !res.destroyed) res.destroy(); });
       res.on('close', () => {
-        child.kill();
+        terminate(child);
         if (session.child === child) { session.child = null; session.response = null; }
       });
     });

@@ -28,7 +28,13 @@ export function sniffStreamFormat(contentType = '', bytes = new Uint8Array()) {
 export async function detectStreamFormat(url, signal) {
   const known = knownStreamFormat(url);
   if (known) return known;
-  if (window.electronAPI?.probeStream) return window.electronAPI.probeStream(url);
+  if (signal?.aborted) return 'native';
+  if (window.electronAPI?.probeStream) {
+    const cancel = () => window.electronAPI.cancelStreamProbe?.();
+    signal?.addEventListener('abort', cancel, { once: true });
+    try { return await window.electronAPI.probeStream(url); }
+    finally { signal?.removeEventListener('abort', cancel); }
+  }
   const controller = new AbortController();
   const abort = () => controller.abort();
   signal?.addEventListener('abort', abort, { once: true });

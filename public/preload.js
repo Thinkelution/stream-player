@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   stopVodAudio: id => ipcRenderer.invoke('stop-vod-audio', id),
   openStreamInBrowser: url => ipcRenderer.invoke('open-stream-in-browser', url),
   probeStream: (url) => ipcRenderer.invoke('probe-stream', url),
+  cancelStreamProbe: () => ipcRenderer.send('cancel-stream-probe'),
   windowAction: (action) => ipcRenderer.invoke('window-action', action),
   setFullscreen: (enabled) => ipcRenderer.invoke('set-fullscreen', enabled),
   getFullscreen: () => ipcRenderer.invoke('get-fullscreen'),

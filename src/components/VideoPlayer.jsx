@@ -8,6 +8,17 @@ import { mediaPosition, mediaDuration, seekMedia } from './mediaClock';
 
 const PLAYBACK_START_TIMEOUT_MS = 30000;
 const BUFFERING_STALL_RECOVERY_MS = 12000;
+// Keep the handoff across player unmounts (closing the mini player, for example).
+let releasePending;
+function releaseSource(id) {
+  // The main process also waits for converters already closing after a disconnect.
+  const stopped = window.electronAPI?.stopVodAudio?.(id);
+  if (!stopped) return;
+  const pending = Promise.allSettled([releasePending, stopped,
+    new Promise(resolve => window.setTimeout(resolve, 150))]);
+  releasePending = pending;
+  pending.then(() => { if (releasePending === pending) releasePending = null; });
+}
 
 const formatMediaTime = (seconds) => {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
@@ -25,6 +36,9 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
   const audioSessionRef = useRef(null);
   const liveRecoveryRef = useRef(null);
   const bypassRecoveryRef = useRef(null);
+  const progressRef = useRef(null);
+  const retriesRef = useRef({ url: null, count: 0 });
+  const disposeRef = useRef(null);
   const playbackCallbackRef = useRef(onPlaybackStarted);
   const channelRef = useRef(channel);
   const recordedSessionRef = useRef(null);
@@ -39,13 +53,13 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
   const [detectedFormat, setDetectedFormat] = useState(null);
   const streamFormat = knownStreamFormat(streamUrl) || (detectedFormat?.url === streamUrl ? detectedFormat.format : null);
   useEffect(() => {
-    if (!streamUrl || knownStreamFormat(streamUrl)) return undefined;
+    if (!streamUrl || knownStreamFormat(streamUrl) || streamFormat) return undefined;
     const controller = new AbortController();
-    detectStreamFormat(streamUrl, controller.signal).catch(() => 'native').then(format => {
+    Promise.resolve(releasePending).then(() => detectStreamFormat(streamUrl, controller.signal)).catch(() => 'native').then(format => {
       if (!controller.signal.aborted) setDetectedFormat({ url: streamUrl, format });
     });
     return () => controller.abort();
-  }, [streamUrl]);
+  }, [streamUrl, streamFormat]);
 
   const startTimerRef = useRef(null);
   const controlsTimerRef = useRef(null);
@@ -116,8 +130,7 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
 
   const stopStream = useCallback((manual = true) => {
     saveWatchProgress();
-    if (audioSessionRef.current) window.electronAPI?.stopVodAudio?.(audioSessionRef.current);
-    audioSessionRef.current = null;
+    disposeRef.current?.();
     streamSessionRef.current += 1;
     stoppedRef.current = manual;
     window.clearTimeout(startTimerRef.current);
@@ -144,6 +157,7 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
     if (!browserUrl) return;
     // Release the provider connection before handing playback to another app.
     stopStream();
+    if (releasePending) await releasePending;
     try {
       if (window.electronAPI?.openStreamInBrowser) {
         if (!await window.electronAPI.openStreamInBrowser(browserUrl)) throw new Error('Browser launch failed');
@@ -170,6 +184,12 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
 
   const reportPlaybackError = useCallback((sessionId, message) => {
     if (!isActiveSession(sessionId)) return;
+    const progress = progressRef.current;
+    if (progress?.lastAdvance && !videoRef.current?.error && !videoRef.current?.ended &&
+        Date.now() - progress.lastAdvance < 2000) {
+      progress.pendingError = message;
+      return;
+    }
     if (liveRecoveryRef.current?.(message)) return;
 
     window.clearTimeout(startTimerRef.current);
@@ -252,7 +272,13 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
   }, []);
 
   useEffect(() => {
-    if (!streamUrl || !streamFormat || !videoRef.current) return undefined;
+    if (!streamUrl || !videoRef.current) return undefined;
+    if (!streamFormat) {
+      setPlaybackError(null);
+      setIsBuffering(true);
+      setHasPlaybackStarted(false);
+      return undefined;
+    }
 
     const sessionId = streamSessionRef.current + 1;
     streamSessionRef.current = sessionId;
@@ -260,6 +286,9 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
     const video = videoRef.current;
     const url = streamUrl;
     let recoveryAttempts = 0;
+    const progress = { time: 0, lastAdvance: 0, stableSince: 0, pendingError: null };
+    progressRef.current = progress;
+    if (retriesRef.current.url !== url) retriesRef.current = { url, count: 0 };
     window.clearTimeout(startTimerRef.current);
     destroyHls();
     video.pause();
@@ -282,15 +311,9 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
     setBufferedTime(0);
     setControlsVisible(true);
 
-    startTimerRef.current = window.setTimeout(() => {
-      reportPlaybackError(
-        sessionId,
-        'This stream did not start within 30 seconds. Try another channel or refresh the playlist.'
-      );
-    }, PLAYBACK_START_TIMEOUT_MS);
-
     const live = !['movie', 'series'].includes(contentType);
     let transport;
+    let cancelPreroll;
     let recoveryId;
     let recovering = false;
     const loadTransport = async (source, type) => {
@@ -308,16 +331,43 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
         if (!isActiveSession(sessionId) || transportRef.current !== player) return;
         reportPlaybackError(sessionId, 'Unable to play this transport stream. Retry or choose another channel.');
       });
-      player.attachMediaElement(video);
-      player.load();
-      player.play()?.catch(() => {
+      const play = () => player.play()?.catch(error => {
+        if (error?.name === 'AbortError') return;
         if (transportRef.current === player) reportPlaybackError(sessionId, 'Playback could not start. Press Play to try again.');
       });
+      player.attachMediaElement(video);
+      if (live) {
+        // Build a small cushion against jitter without waiting indefinitely on slow feeds.
+        video.autoplay = false;
+        let timer;
+        const begin = () => {
+          cancelPreroll?.();
+          if (isActiveSession(sessionId) && transportRef.current === player) play();
+        };
+        const checkBuffer = () => {
+          if (!video.buffered.length) return;
+          const start = Math.max(video.currentTime, video.buffered.start(0));
+          if (video.buffered.end(0) - start >= 1.5) begin();
+        };
+        cancelPreroll = () => {
+          window.clearTimeout(timer);
+          video.removeEventListener('progress', checkBuffer);
+          video.removeEventListener('canplay', checkBuffer);
+          cancelPreroll = null;
+        };
+        video.addEventListener('progress', checkBuffer);
+        video.addEventListener('canplay', checkBuffer);
+        timer = window.setTimeout(begin, 2500);
+      }
+      player.load();
+      if (!live) play();
     };
     const releaseTransport = () => {
+      cancelPreroll?.();
       if (transport && transportRef.current === transport) {
         transportRef.current = null;
         transport.destroy();
+        video.autoplay = true;
       }
     };
     const checkSilent = () => {
@@ -371,15 +421,9 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
     const cleanupLive = () => {
       liveRecoveryRef.current = null;
       video.removeEventListener('timeupdate', checkSilent);
-      if (recoveryId && audioSessionRef.current === recoveryId) {
-        window.electronAPI.stopVodAudio(recoveryId);
-        audioSessionRef.current = null;
-      }
       releaseTransport();
     };
-    const shouldUseHls = HLS.isSupported() && streamFormat === 'hls';
-
-    if (shouldUseHls) {
+    const startHls = () => {
       const hls = new HLS({
         lowLatencyMode: false,
         startFragPrefetch: true,
@@ -416,7 +460,7 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
 
         setLevels(hls.levels || []);
         setCaptions(hls.subtitleTracks || []);
-        video.play().catch(() => { if (!recovering) reportPlaybackError(sessionId, 'Playback could not start. Press Play to try again.'); });
+        video.play().catch(error => { if (!recovering && error?.name !== 'AbortError') reportPlaybackError(sessionId, 'Playback could not start. Press Play to try again.'); });
       });
 
       hls.on(HLS.Events.SUBTITLE_TRACKS_UPDATED, () => {
@@ -451,29 +495,9 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
         reportPlaybackError(sessionId, 'Unable to play this stream. Try another channel or refresh the playlist.');
       });
 
-      return () => {
-        if (isActiveSession(sessionId)) streamSessionRef.current += 1;
-        window.clearTimeout(startTimerRef.current);
-        destroyHls(hls);
-        window.clearTimeout(audioCheckTimer);
-        cleanupLive();
-        video.pause();
-        video.removeAttribute('src');
-        video.load();
-      };
-    }
-
-    if (streamFormat === 'mpegts' || streamFormat === 'flv') {
-      loadTransport(url, streamFormat).catch(() => reportPlaybackError(sessionId, 'Unable to initialize transport stream playback.'));
-      return () => {
-        if (isActiveSession(sessionId)) streamSessionRef.current += 1;
-        window.clearTimeout(startTimerRef.current);
-        cleanupLive();
-        video.pause(); video.removeAttribute('src'); video.load();
-      };
-    }
-
-    if (streamFormat === 'native' || video.canPlayType('application/vnd.apple.mpegurl')) {
+      return () => window.clearTimeout(audioCheckTimer);
+    };
+    const startNative = () => {
       const audioId = window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
       audioSessionRef.current = audioId;
       const play = () => video.play().catch(error => {
@@ -520,22 +544,93 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
       };
       prepare().catch(() => reportPlaybackError(sessionId, 'Unable to prepare audio for this title. Retry playback.'));
 
-      return () => {
-        if (isActiveSession(sessionId)) streamSessionRef.current += 1;
-        window.clearTimeout(startTimerRef.current);
-        window.electronAPI?.stopVodAudio?.(audioId);
-        if (audioSessionRef.current === audioId) audioSessionRef.current = null;
-        cleanupLive();
-        mediaClockRef.current = null;
-        video.removeEventListener('canplay', ready);
-        video.pause();
-        video.removeAttribute('src');
-        video.load();
-      };
-    }
-
-    reportPlaybackError(sessionId, 'This stream format is not supported on this device.');
-    return undefined;
+      return () => video.removeEventListener('canplay', ready);
+    };
+    let cleanup;
+    let disposed = false;
+    const start = () => {
+      if (disposed || !isActiveSession(sessionId)) return;
+      startTimerRef.current = window.setTimeout(() => {
+        reportPlaybackError(sessionId, 'This stream did not start within 30 seconds. Try another channel or refresh the playlist.');
+      }, PLAYBACK_START_TIMEOUT_MS);
+      if (streamFormat === 'hls' && HLS.isSupported()) cleanup = startHls();
+      else if (streamFormat === 'mpegts' || streamFormat === 'flv') {
+        loadTransport(url, streamFormat).catch(() => reportPlaybackError(sessionId, 'Unable to initialize transport stream playback.'));
+      } else if (streamFormat === 'native' || video.canPlayType('application/vnd.apple.mpegurl')) cleanup = startNative();
+      else reportPlaybackError(sessionId, 'This stream format is not supported on this device.');
+    };
+    if (releasePending) releasePending.then(start);
+    else start();
+    const advance = () => {
+      if (!isActiveSession(sessionId) || video.paused || video.seeking || video.ended ||
+          video.currentTime <= progress.time) return;
+      const now = Date.now();
+      if (now - progress.lastAdvance > 2000) progress.stableSince = now;
+      progress.time = video.currentTime;
+      progress.lastAdvance = now;
+      progress.pendingError = null;
+      if (now - progress.stableSince >= 15000) {
+        recoveryAttempts = 0;
+        retriesRef.current.count = 0;
+      }
+      markPlaybackStarted(sessionId);
+    };
+    const resetTime = () => { progress.time = video.currentTime; progress.lastAdvance = 0; };
+    const resumeClock = () => {
+      if (progress.lastAdvance) progress.lastAdvance = progress.stableSince = Date.now();
+    };
+    video.addEventListener('play', resumeClock);
+    video.addEventListener('timeupdate', advance);
+    video.addEventListener('seeked', resetTime);
+    video.addEventListener('emptied', resetTime);
+    const watchdog = window.setInterval(() => {
+      if (!isActiveSession(sessionId) || !progress.lastAdvance || video.seeking) return;
+      if (video.currentTime > progress.time && !video.paused) { advance(); return; }
+      if (video.paused && !video.error && !video.ended) return;
+      const stalled = Date.now() - progress.lastAdvance;
+      if (stalled < 2000) return;
+      if (['movie', 'series'].includes(contentType)) {
+        if (progress.pendingError) {
+          reportPlaybackError(sessionId, progress.pendingError);
+          progress.pendingError = null;
+        }
+        return;
+      }
+      startBuffering();
+      if (stalled < (progress.pendingError || video.ended ? 3000 : 8000)) return;
+      progress.lastAdvance = 0;
+      if (retriesRef.current.count < 2) {
+        retriesRef.current.count++;
+        setReloadNonce(n => n + 1);
+      } else {
+        liveRecoveryRef.current = null;
+        reportPlaybackError(sessionId, 'The live stream stopped responding. Retry playback or choose another channel.');
+      }
+    }, 1000);
+    const dispose = () => {
+      if (disposed) return;
+      disposed = true;
+      streamSessionRef.current++;
+      window.clearInterval(watchdog);
+      video.removeEventListener('play', resumeClock);
+      video.removeEventListener('timeupdate', advance);
+      video.removeEventListener('seeked', resetTime);
+      video.removeEventListener('emptied', resetTime);
+      progressRef.current = null;
+      window.clearTimeout(startTimerRef.current);
+      releaseSource(audioSessionRef.current);
+      audioSessionRef.current = null;
+      cleanup?.();
+      destroyHls();
+      cleanupLive();
+      mediaClockRef.current = null;
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+      disposeRef.current = null;
+    };
+    disposeRef.current = dispose;
+    return dispose;
   }, [streamUrl, contentType, playbackToken, streamFormat, reloadNonce, destroyHls, isActiveSession, markPlaybackStarted, reportPlaybackError, startBuffering]);
 
 
@@ -581,16 +676,19 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
     if (!video) return;
 
     if (isStopped || playbackError) {
+      retriesRef.current.count = 0;
       setReloadNonce((value) => value + 1);
       return;
     }
 
     if (video.paused) {
+      const sessionId = streamSessionRef.current;
       video.play().then(() => {
+        if (!isActiveSession(sessionId)) return;
         setIsPlaying(true);
         showControlsTemporarily();
-      }).catch(() => {
-        setPlaybackError('Unable to resume this stream. Try another channel.');
+      }).catch(error => {
+        if (error.name !== 'AbortError') reportPlaybackError(sessionId, 'Unable to resume this stream. Try another channel.');
       });
     } else {
       video.pause();
@@ -754,7 +852,7 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
           <div className="video-overlay error-overlay">
             <strong>Playback issue</strong>
             <span>{playbackError}</span>
-            <button className="btn btn-primary" onClick={() => setReloadNonce(value => value + 1)}>Retry playback</button>
+            <button className="btn btn-primary" onClick={togglePlay}>Retry playback</button>
           </div>
         )}
         {pip.error && <div className="pip-notice" role="status">{pip.error}</div>}
@@ -762,7 +860,7 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
           ref={videoRef}
           autoPlay
           playsInline
-          onCanPlay={() => markPlaybackStarted(streamSessionRef.current)}
+          onCanPlay={event => { if (!event.currentTarget.paused) markPlaybackStarted(streamSessionRef.current); }}
           onPlaying={() => {
             if (stoppedRef.current) return;
             markPlaybackStarted(streamSessionRef.current);
@@ -784,10 +882,10 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
             setControlsVisible(true);
           }}
           onWaiting={startBuffering}
-          onStalled={startBuffering}
+          onStalled={event => { if (event.currentTarget.readyState < 3) startBuffering(); }}
           onCanPlayThrough={() => markPlaybackStarted(streamSessionRef.current)}
-          onError={() => {
-            if (!stoppedRef.current) {
+          onError={event => {
+            if (!stoppedRef.current && event.currentTarget.error && event.currentTarget.error.code !== 1) {
               reportPlaybackError(
                 streamSessionRef.current,
                 'Unable to play this stream. Try another channel or refresh the playlist.'

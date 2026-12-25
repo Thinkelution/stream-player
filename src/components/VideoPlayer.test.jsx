@@ -69,6 +69,37 @@ test('stop destroys the stream and ignores late playing events', () => {
   expect(hls.destroy).toHaveBeenCalledTimes(1); expect(onPlaybackStarted).not.toHaveBeenCalled();
 });
 
+test('advancing video suppresses late errors and clears a stale retry overlay', () => {
+  render();
+  const video = container.querySelector('video');
+  Object.defineProperty(video, 'paused', { configurable: true, value: false });
+  const fail = () => HLS.instances[0].handlers.error(null, { fatal: true, type: 'other' });
+  act(fail);
+  expect(container.querySelector('.error-overlay')).toBeTruthy();
+  act(() => { video.currentTime = 1; video.dispatchEvent(new Event('timeupdate')); });
+  expect(container.querySelector('.error-overlay')).toBeNull();
+  act(fail);
+  expect(container.querySelector('.error-overlay')).toBeNull();
+});
+
+test('live reconnect waits for a sustained stall and does not interrupt a pause', () => {
+  jest.useFakeTimers();
+  try {
+    render();
+    const video = container.querySelector('video');
+    Object.defineProperty(video, 'paused', { configurable: true, value: false });
+    act(() => { video.currentTime = 2; video.dispatchEvent(new Event('timeupdate')); });
+    Object.defineProperty(video, 'paused', { configurable: true, value: true });
+    act(() => jest.advanceTimersByTime(10000));
+    expect(HLS).toHaveBeenCalledTimes(1);
+    Object.defineProperty(video, 'paused', { configurable: true, value: false });
+    act(() => { video.currentTime = 3; video.dispatchEvent(new Event('timeupdate')); });
+    act(() => jest.advanceTimersByTime(9000));
+    expect(HLS).toHaveBeenCalledTimes(2);
+    expect(HLS.instances[0].destroy).toHaveBeenCalledTimes(1);
+  } finally { jest.useRealTimers(); }
+});
+
 test('mini-player navigation preserves the media element and stream engine', () => {
   render(); const video = container.querySelector('video');
   render({ mini: true }); expect(container.querySelector('video')).toBe(video);

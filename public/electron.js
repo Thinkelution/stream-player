@@ -211,7 +211,7 @@ ipcMain.handle('prepare-vod-audio', async (event, id, url, supported) => {
   catch { throw new Error('Unable to prepare compatible audio. Please retry playback.'); }
 });
 ipcMain.handle('stop-vod-audio', (event, id) => {
-  if (event.sender === mainWindow?.webContents) vodAudio.stop(id);
+  if (event.sender === mainWindow?.webContents) return vodAudio.stop(id);
 });
 
 ipcMain.handle('set-fullscreen', (event, enabled) => {
@@ -231,9 +231,15 @@ ipcMain.handle('window-action', (event, action) => {
 });
 
 // Inspect only a small prefix of extensionless streams, then close the probe connection.
+let activeProbe;
+ipcMain.on('cancel-stream-probe', event => {
+  if (event.sender === mainWindow?.webContents) activeProbe?.abort();
+});
 ipcMain.handle('probe-stream', async (event, url) => {
   if (event.sender !== mainWindow?.webContents || !/^https?:\/\//i.test(url)) return 'native';
+  activeProbe?.abort();
   const controller = new AbortController();
+  activeProbe = controller;
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
     const response = await axios.get(url, { responseType: 'stream', signal: controller.signal, headers: playerHeaders });
@@ -253,6 +259,7 @@ ipcMain.handle('probe-stream', async (event, url) => {
     return 'native';
   } finally {
     clearTimeout(timer);
+    if (activeProbe === controller) activeProbe = null;
     controller.abort();
   }
 });
