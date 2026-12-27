@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import SubtitlePanel, { readCues } from './SubtitlePanel';
 import HLS from 'hls.js';
 import { knownStreamFormat, detectStreamFormat, browserHlsUrl } from '../streamFormat';
 import usePictureInPicture from './usePictureInPicture';
@@ -29,6 +30,38 @@ const formatMediaTime = (seconds) => {
   if (hours > 0) return `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   return `${minutes}:${String(secs).padStart(2, '0')}`;
 };
+
+function audioLabel(track, index) {
+  const lang = track.lang || track.language;
+  let label = track.name || track.label;
+  if (lang && lang !== 'und') {
+    try {
+      const language = new Intl.DisplayNames(['en'], { type: 'language' }).of(lang);
+      label = label && label !== lang && label !== language ? language + ' · ' + label : language;
+    } catch { /* Some providers send nonstandard language codes. */ }
+  }
+  return (index + 1) + ' · ' + (label || 'Audio') + (track.codec ? ' · ' + track.codec.toUpperCase() : '');
+}
+
+// mpegts.js exposes only the default audio through MediaSource. Inspect its
+// first program map before requesting FFmpeg, avoiding a probe on every zap.
+function watchProgramMap(logging, onMultiple) {
+  if (!logging.addLogListener) return;
+  const audioTypes = new Set([3, 4, 15, 17, 0x81, 0x87]);
+  const remove = () => logging.removeLogListener(listener);
+  function listener(_, message) {
+    const marker = 'Parsed first PMT: ';
+    const start = message.indexOf(marker);
+    if (start < 0) return;
+    remove();
+    let map;
+    try { map = JSON.parse(message.slice(start + marker.length)); } catch { return; }
+    const types = Object.values(map?.pid_stream_type || {});
+    if (types.filter(type => audioTypes.has(type)).length > 1) onMultiple();
+  }
+  logging.addLogListener(listener);
+  return remove;
+}
 
 function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress, channels = [], channelListLabel = 'Channels', fullscreenPrograms = [], getCurrentProgram, selectedChannel, onSelectChannel, isFavorite, onToggleFavorite, getChannelKey }) {
   const videoRef = useRef(null);
@@ -81,6 +114,13 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
   const [bufferedTime, setBufferedTime] = useState(0);
   const [levels, setLevels] = useState([]);
   const [selectedLevel, setSelectedLevel] = useState(-1);
+  const [audioTracks, setAudioTracks] = useState([]);
+  const [audioIndex, setAudioIndex] = useState(0);
+  const switchAudio = useRef(null);
+  const [subtitlePanel, setSubtitlePanel] = useState(false);
+  const [external, setExternal] = useState(null);
+  const [externalActive, setExternalActive] = useState(false);
+  const [embeddedCues, setEmbeddedCues] = useState([]);
   const [captions, setCaptions] = useState([]);
   const [selectedCaption, setSelectedCaption] = useState(-1);
   const [controlsVisible, setControlsVisible] = useState(true);
@@ -145,6 +185,12 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
     setPlaybackError(null);
     setIsPlaying(false);
     setLevels([]);
+    setSubtitlePanel(false);
+    setExternal(null);
+    setExternalActive(false);
+    setEmbeddedCues([]);
+    setAudioTracks([]);
+    setAudioIndex(0);
     setCaptions([]);
     setCurrentTime(0);
     setDuration(0);
@@ -302,6 +348,12 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
     setPlaybackError(null);
     setIsPlaying(false);
     setLevels([]);
+    setSubtitlePanel(false);
+    setExternal(null);
+    setExternalActive(false);
+    setEmbeddedCues([]);
+    setAudioTracks([]);
+    setAudioIndex(0);
     setSelectedLevel(-1);
     setCaptions([]);
     setSelectedCaption(-1);
@@ -313,6 +365,7 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
 
     const live = !['movie', 'series'].includes(contentType);
     let transport;
+    let removeMapListener;
     let cancelPreroll;
     let recoveryId;
     let recovering = false;
@@ -321,6 +374,11 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
       if (!isActiveSession(sessionId) || (recovering && source === url)) return;
       if (!mpegts.isSupported()) throw new Error('Transport unavailable');
       mpegts.LoggingControl.enableAll = false;
+      if (type === 'mpegts' && source === url && liveRecoveryRef.current) {
+        removeMapListener = watchProgramMap(mpegts.LoggingControl, () => {
+          if (isActiveSession(sessionId)) liveRecoveryRef.current?.('Unable to load audio tracks.', true);
+        });
+      }
       const player = mpegts.createPlayer({ type, url: source, isLive: live }, {
         enableWorker: true, autoCleanupSourceBuffer: true,
         autoCleanupMaxBackwardDuration: 30, autoCleanupMinBackwardDuration: 15,
@@ -363,6 +421,8 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
       if (!live) play();
     };
     const releaseTransport = () => {
+      removeMapListener?.();
+      removeMapListener = null;
       cancelPreroll?.();
       if (transport && transportRef.current === transport) {
         transportRef.current = null;
@@ -409,6 +469,17 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
             return;
           }
           startTimerRef.current = window.setTimeout(() => reportPlaybackError(sessionId, message), PLAYBACK_START_TIMEOUT_MS);
+          setAudioTracks(result.tracks || []);
+          setAudioIndex(0);
+          switchAudio.current = index => {
+            releaseTransport();
+            video.pause();
+            video.removeAttribute('src');
+            video.load();
+            startBuffering();
+            loadTransport(result.url + '?audio=' + index, 'mpegts')
+              .catch(() => reportPlaybackError(sessionId, 'Unable to switch audio tracks.'));
+          };
           return loadTransport(result.url, 'mpegts');
         }).catch(() => {
           if (!isActiveSession(sessionId)) return;
@@ -452,12 +523,21 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
           }
         }, 10000);
       }
+      const syncAudio = () => {
+        if (!isActiveSession(sessionId) || recovering) return;
+        setAudioTracks(hls.audioTracks || []);
+        setAudioIndex(Math.max(0, hls.audioTrack ?? 0));
+      };
+      switchAudio.current = index => { hls.audioTrack = index; };
+      hls.on(HLS.Events.AUDIO_TRACKS_UPDATED, syncAudio);
+      hls.on(HLS.Events.AUDIO_TRACK_SWITCHED, syncAudio);
       hls.loadSource(url);
       hls.attachMedia(video);
 
       hls.on(HLS.Events.MANIFEST_PARSED, () => {
         if (!isActiveSession(sessionId) || recovering) return;
 
+        syncAudio();
         setLevels(hls.levels || []);
         setCaptions(hls.subtitleTracks || []);
         video.play().catch(error => { if (!recovering && error?.name !== 'AbortError') reportPlaybackError(sessionId, 'Playback could not start. Press Play to try again.'); });
@@ -513,6 +593,7 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
         }
       };
       video.addEventListener('canplay', ready);
+      let unsubscribe;
       const prepare = async () => {
         let compatible;
         if (['movie', 'series'].includes(contentType) && window.electronAPI?.prepareVodAudio) {
@@ -525,18 +606,55 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
           return;
         }
         if (compatible) {
+          let track = 0;
+          setAudioTracks(compatible.tracks || []);
           const clock = { duration: compatible.duration, offset: 0, loading: true };
+          let seq = 0;
+          let pending = '';
+          let subtitle = -1;
+          if (compatible.subtitles?.length) {
+            setCaptions(compatible.subtitles.map((item, index) => ({
+              name: audioLabel({ lang: item.lang }, index), embedded: true,
+            })));
+            clock.selectSubtitle = index => {
+              if (subtitle === index) return;
+              const restart = index >= 0;
+              subtitle = index;
+              if (restart) clock.seek(mediaPosition(video, clock));
+              else setEmbeddedCues([]);
+            };
+            unsubscribe = window.electronAPI.onSubtitle((id, revision, text) => {
+              if (id !== audioId || revision !== seq || subtitle < 0 || !isActiveSession(sessionId)) return;
+              pending += text.replace(/\r/g, '');
+              const end = pending.lastIndexOf('\n\n');
+              if (end < 0) {
+                if (pending.length > 65536) pending = '';
+                return;
+              }
+              const cues = readCues(pending.slice(0, end));
+              pending = pending.slice(end + 2);
+              if (cues.length) setEmbeddedCues(previous => previous.concat(cues));
+            });
+          }
           clock.seek = position => {
             const paused = video.paused && video.readyState > 0;
             clock.loading = true;
             clock.stayPaused = paused;
             video.pause();
             clock.offset = Math.max(0, Math.min(clock.duration - .1, Number(position) || 0));
-            video.src = `${compatible.url}?start=${clock.offset}`;
+            seq++;
+            pending = '';
+            setEmbeddedCues([]);
+            video.src = compatible.url + '?start=' + clock.offset + (track ? '&audio=' + track : '') +
+              (subtitle >= 0 ? '&sub=' + subtitle + '&seq=' + seq : '');
             setCurrentTime(clock.offset);
             setDuration(clock.duration);
             startBuffering();
             if (!paused) play();
+          };
+          switchAudio.current = index => {
+            track = index;
+            clock.seek(mediaPosition(video, clock));
           };
           mediaClockRef.current = clock;
           clock.seek(channelRef.current?.resumeAt || 0);
@@ -544,7 +662,7 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
       };
       prepare().catch(() => reportPlaybackError(sessionId, 'Unable to prepare audio for this title. Retry playback.'));
 
-      return () => video.removeEventListener('canplay', ready);
+      return () => { unsubscribe?.(); video.removeEventListener('canplay', ready); };
     };
     let cleanup;
     let disposed = false;
@@ -620,6 +738,7 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
       window.clearTimeout(startTimerRef.current);
       releaseSource(audioSessionRef.current);
       audioSessionRef.current = null;
+      switchAudio.current = null;
       cleanup?.();
       destroyHls();
       cleanupLive();
@@ -759,6 +878,29 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
     setBufferedTime(mediaPosition(video, mediaClockRef.current));
   };
 
+  useEffect(() => {
+    const tracks = videoRef.current?.audioTracks;
+    if (!tracks?.addEventListener) return;
+    const update = () => {
+      if (switchAudio.current || stoppedRef.current) return;
+      const available = Array.from(tracks);
+      setAudioTracks(available);
+      setAudioIndex(Math.max(0, available.findIndex(item => item.enabled)));
+    };
+    const events = ['addtrack', 'removetrack', 'change'];
+    events.forEach(event => tracks.addEventListener(event, update));
+    return () => events.forEach(event => tracks.removeEventListener(event, update));
+  }, [streamUrl, playbackToken]);
+
+  const changeAudio = event => {
+    const index = Number(event.target.value);
+    if (!audioTracks[index] || index === audioIndex) return;
+    setAudioIndex(index);
+    if (switchAudio.current) switchAudio.current(index);
+    else audioTracks.forEach((track, i) => { track.enabled = i === index; });
+    showControlsTemporarily();
+  };
+
   const changeLevel = (event) => {
     const level = Number(event.target.value);
     setSelectedLevel(level);
@@ -769,7 +911,7 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
   useEffect(() => {
     const tracks = videoRef.current?.textTracks;
     const update = () => {
-      if (hlsRef.current?.subtitleTracks?.length) return;
+      if (hlsRef.current?.subtitleTracks?.length || mediaClockRef.current?.selectSubtitle) return;
       const available = Array.from(tracks || []).filter(track => ['subtitles', 'captions'].includes(track.kind));
       setCaptions(available.map(track => ({ name: track.label, lang: track.language, nativeTrack: track })));
       setSelectedCaption(available.findIndex(track => track.mode === 'showing'));
@@ -784,10 +926,12 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
     };
   }, [streamUrl, playbackToken]);
 
-  const changeCaption = (event) => {
-    const track = Number(event.target.value);
+  const selectCaption = value => {
+    const track = value === -2 ? -1 : value;
+    setExternalActive(value === -2);
     setSelectedCaption(track);
-    if (hlsRef.current && !captions.some(item => item.nativeTrack)) {
+    if (mediaClockRef.current?.selectSubtitle) mediaClockRef.current.selectSubtitle(track);
+    else if (hlsRef.current && !captions.some(item => item.nativeTrack)) {
       hlsRef.current.subtitleDisplay = track !== -1;
       hlsRef.current.subtitleTrack = track;
     }
@@ -796,6 +940,10 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
     }
     showControlsTemporarily();
   };
+
+  const cueTime = currentTime - (externalActive ? 0 : mediaClockRef.current?.offset || 0);
+  const cues = externalActive ? external?.cues : embeddedCues;
+  const subtitleText = cues?.filter(cue => cue.start <= cueTime && cue.end > cueTime).map(cue => cue.text).join('\n');
 
   const toggleFullscreen = () => {
     if (window.electronAPI?.setFullscreen) {
@@ -836,6 +984,9 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
         </button>
       </div>
       <div className={`video-shell ${isFullscreen ? 'is-fullscreen' : ''}`} onMouseMove={handleShellMouseMove} onFocus={showControlsTemporarily}>
+        {subtitlePanel && <SubtitlePanel channel={channel} close={() => setSubtitlePanel(false)}
+          load={file => { setExternal(file); selectCaption(-2); setSubtitlePanel(false); }}/>}
+        {subtitleText && <div className="subtitle-text"><span>{subtitleText}</span></div>}
         {isBuffering && !isStopped && (
           <div className={`video-overlay ${hasPlaybackStarted ? 'buffering-overlay' : ''}`}>
             <div className="spinner" />
@@ -976,8 +1127,13 @@ function VideoPlayer({ mini = false, channel, onPlaybackStarted, onWatchProgress
                 <option key={index} value={index}>{level.height ? `${level.height}p` : `Level ${index + 1}`}</option>
               ))}
             </select>}
-            {captions.length > 0 && <select className="control-select" value={selectedCaption} onChange={changeCaption} disabled={!captions.length} title="Closed captions" aria-label="Closed captions">
+            {audioTracks.length > 1 && <select className="control-select audio-select" value={audioIndex} onChange={changeAudio} title="Audio track" aria-label="Audio track">
+              {audioTracks.map((track, index) => <option key={index} value={index}>{audioLabel(track, index)}</option>)}
+            </select>}
+            {isVod && !isStopped && <button type="button" className="icon-control add-subtitles" title="Add subtitles" aria-label="Add subtitles" onClick={() => setSubtitlePanel(true)}>CC+</button>}
+            {(captions.length > 0 || external) && <select className="control-select audio-select" value={externalActive ? -2 : selectedCaption} onChange={event => selectCaption(Number(event.target.value))} title="Closed captions" aria-label="Closed captions">
               <option value={-1}>CC Off</option>
+              {external && <option value={-2}>{external.name}</option>}
               {captions.map((track, index) => (
                 <option key={index} value={index}>{track.name || track.lang || `CC ${index + 1}`}</option>
               ))}

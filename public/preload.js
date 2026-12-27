@@ -1,6 +1,12 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('electronAPI', {
+  onSubtitle: callback => {
+    const listener = (_event, id, seq, text) => callback(id, seq, text);
+    ipcRenderer.on('subtitle-data', listener);
+    return () => ipcRenderer.removeListener('subtitle-data', listener);
+  },
+  openSubtitles: request => ipcRenderer.invoke('open-subtitles', request),
   platform: process.platform,
   prepareLiveAudio: (id, url) => ipcRenderer.invoke('prepare-live-audio', id, url),
   prepareVodAudio: (id, url, supported) => ipcRenderer.invoke('prepare-vod-audio', id, url, supported),

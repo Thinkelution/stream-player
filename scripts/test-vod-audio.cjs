@@ -9,8 +9,8 @@ const ffmpeg = require('ffmpeg-static');
 const { createVodAudio, parseProbe } = require('../public/vod-audio.cjs');
 
 test('reads duration and audio stream indices including language and stream IDs', () => {
-  assert.deepEqual(parseProbe('Duration: 01:02:03.50\nStream #0:1[0x2](eng): Audio: ac3, 48000 Hz\nStream #0:2: Audio: aac'),
-    { duration: 3723.5, audio: [{ index: 1, codec: 'ac3' }, { index: 2, codec: 'aac' }] });
+  assert.deepEqual(parseProbe('Duration: 01:02:03.50\nStream #0:1[0x2](eng): Audio: ac3, 48000 Hz\nStream #0:2: Audio: aac\nOutput #0, null\nStream #0:0: Audio: pcm_s16le'),
+    { subtitles: [], duration: 3723.5, audio: [{ index: 1, codec: 'ac3', lang: 'eng' }, { index: 2, codec: 'aac', lang: '' }] });
 });
 
 test('converts AC3, bypasses supported audio, seeks, and closes its endpoint', async () => {
@@ -58,6 +58,24 @@ test('converts AC3, bypasses supported audio, seeks, and closes its endpoint', a
     assert.ok(decoded.some(byte => byte !== 0));
     service.stop('live');
     assert.equal((await fetch(live.url)).status, 404);
+    // Two supported AAC tracks, one silent, so we can verify selection by decoding.
+    execFileSync(ffmpeg, ['-v', 'error', '-y', '-i', path.join(dir, 'output-0.mp4'),
+      '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-map', '0:v', '-map', '1:a', '-map', '0:a',
+      '-metadata:s:a:0', 'language=fra', '-metadata:s:a:1', 'language=eng', '-t', '3',
+      '-c:v', 'copy', '-c:a', 'aac', '-movflags', '+faststart', media], { windowsHide: true });
+    for (const isLive of [false, true]) {
+      const multi = await service.prepare('multi', url + '?multi', [], isLive);
+      assert.deepEqual(multi.tracks.map(t => t.lang), ['fra', 'eng']);
+      assert.equal((await fetch(multi.url + '?audio=2')).status, 400);
+      for (const track of [0, 1]) {
+        const response = await fetch(multi.url + '?audio=' + track);
+        const pcm = execFileSync(ffmpeg, ['-v', 'error', '-i', 'pipe:0', '-map', '0:a:0', '-f', 's16le', '-'],
+          { input: Buffer.from(await response.arrayBuffer()), windowsHide: true });
+        assert.ok(pcm.length > 48000);
+        assert.equal(pcm.some(byte => byte !== 0), track === 1);
+      }
+      await service.stop('multi');
+    }
     const cancelled = service.prepare('cancelled', url);
     service.stop('cancelled');
     assert.equal(await cancelled, null);

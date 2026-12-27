@@ -1098,9 +1098,24 @@ button {
 }
 
 .control-select {
+  color-scheme: dark;
+  background-color: #172333;
+  color: #f1f5f9;
   max-width: 7rem;
   padding: 0.35rem 0.55rem;
 }
+
+.control-select option {
+  background-color: #101a25;
+  color: #f1f5f9;
+}
+
+.control-select option:checked {
+  background-color: #115e59;
+  color: #fff;
+}
+
+.control-select.audio-select { max-width: 12rem; }
 
 .icon-control:hover:not(:disabled),
 .control-select:hover:not(:disabled) {
@@ -1525,3 +1540,27 @@ button {
 .epg-now-line { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--accent); pointer-events: none; z-index: 2; opacity: .7; }
 .epg-browser .vod-pagination { flex-shrink: 0; margin-top: .65rem; }
 @media(max-width:900px) { .epg-browser .catalog-toolbar { flex-wrap: wrap; } .epg-timeline-scroll { --channel-width: 180px; } }
+
+.subtitle-panel {
+  position: absolute; z-index: 12; top: 50%; right: 1rem; transform: translateY(-50%);
+  width: min(25rem, calc(100% - 2rem)); max-height: 92%; overflow: auto;
+  display: grid; gap: .75rem; padding: 1rem; color: #eef6ff;
+  background: #101a25; border: 1px solid #334455; border-radius: .8rem;
+  box-shadow: 0 1rem 4rem #0009;
+}
+.subtitle-panel header { display: flex; justify-content: space-between; align-items: center; }
+.subtitle-panel label { display: grid; gap: .4rem; }
+.subtitle-panel form { display: grid; grid-template-columns: minmax(0, 1fr) 6rem; gap: .4rem; }
+.subtitle-panel input { min-width: 0; width: 100%; }
+.subtitle-panel small { color: #adc0d3; }
+.subtitle-panel .btn { white-space: normal; overflow-wrap: anywhere; }
+.subtitle-text {
+  position: absolute; z-index: 2; bottom: 7%; inset-inline: 5%; text-align: center;
+  color: white; font-size: clamp(1rem, 2vw, 2.6rem); font-weight: 600; line-height: 1.35;
+  white-space: pre-line; pointer-events: none; overflow-wrap: anywhere;
+}
+.subtitle-text span { background: #000c; padding: .08em .3em; box-decoration-break: clone; }
+.video-shell:has(.player-controls.visible) .subtitle-text { bottom: min(35%, 10rem); }
+.icon-control.add-subtitles { width: auto; padding: 0 .5rem; font-weight: 700; }
+.mini-player .add-subtitles, .mini-player .subtitle-panel { display: none; }
+.mini-player .subtitle-text { font-size: .9rem; }

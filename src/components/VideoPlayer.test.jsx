@@ -17,7 +17,7 @@ jest.mock('hls.js', () => {
   Mock.create = Mock.getMockImplementation();
   Mock.instances = instances;
   Mock.isSupported = () => true;
-  Mock.Events = { MANIFEST_PARSED: 'manifest', SUBTITLE_TRACKS_UPDATED: 'subtitles', ERROR: 'error' };
+  Mock.Events = { MANIFEST_PARSED: 'manifest', AUDIO_TRACKS_UPDATED: 'audio', AUDIO_TRACK_SWITCHED: 'switched', SUBTITLE_TRACKS_UPDATED: 'subtitles', ERROR: 'error' };
   Mock.ErrorTypes = { NETWORK_ERROR: 'network', MEDIA_ERROR: 'media' };
   return Mock;
 });
@@ -210,4 +210,67 @@ test('failed browser handoff shows a recoverable error without exposing the URL'
   expect(container.textContent).toContain('Could not open the system browser');
   expect(container.textContent).not.toContain(channel.url);
   delete window.electronAPI;
+});
+
+test('live HLS audio menu follows current renditions and resets on channel change', () => {
+  render();
+  const hls = HLS.instances[0];
+  const menu = () => container.querySelector('[aria-label="Audio track"]');
+  hls.audioTracks = [{ lang: 'fr' }];
+  act(() => hls.handlers.manifest());
+  expect(menu()).toBeNull();
+  hls.audioTracks = [...hls.audioTracks, { lang: 'en' }];
+  act(() => hls.handlers.audio());
+  expect(menu().textContent).toContain('English');
+  act(() => Simulate.change(menu(), { target: { value: '1' } }));
+  expect(hls.audioTrack).toBe(1);
+  render({ channel: { ...channel, url: 'https://example.test/next.m3u8' } });
+  act(() => hls.handlers.switched());
+  expect(menu()).toBeNull();
+});
+
+test('series preserves its clock on audio and subtitle changes and ignores stale subtitle data', async () => {
+  let callback;
+  const unsubscribe = jest.fn();
+  window.electronAPI = {
+    prepareVodAudio: jest.fn().mockResolvedValue({ url: 'http://127.0.0.1:1234/video.mp4', duration: 900,
+      tracks: [{ lang: 'fra' }, { lang: 'eng' }], subtitles: [{ lang: 'eng' }] }),
+    onSubtitle: fn => { callback = fn; return unsubscribe; },
+  };
+  await act(async () => root.render(<VideoPlayer channel={{ ...channel, url: 'https://example.test/show.mp4', contentType: 'series', resumeAt: 110 }}/>));
+  const video = container.querySelector('video');
+  video.currentTime = 5;
+  const choose = (label, value) => act(() => Simulate.change(container.querySelector('[aria-label="' + label + '"]'), { target: { value } }));
+  choose('Audio track', '1');
+  expect(video.src).toContain('start=115&audio=1');
+  video.currentTime = 2;
+  choose('Closed captions', '0');
+  expect(video.src).toContain('start=117&audio=1&sub=0&seq=3');
+  const id = window.electronAPI.prepareVodAudio.mock.calls[0][0];
+  act(() => {
+    callback(id, 2, '00:00.000 --> 00:04.500\nold\n\n');
+    callback(id, 3, '00:00.000 --> 00:04.500\nnew');
+    callback(id, 3, ' caption\n\n');
+  });
+  expect(container.querySelector('.subtitle-text').textContent).toBe('new caption');
+  choose('Closed captions', '-1');
+  expect(container.querySelector('.subtitle-text')).toBeNull();
+  render();
+  expect(unsubscribe).toHaveBeenCalled();
+});
+
+test('OpenSubtitles searches by episode without sending the provider URL and loads the selected file', async () => {
+  const openSubtitles = jest.fn().mockResolvedValueOnce({ results: [{ name: 'English.srt', id: 42 }] })
+    .mockResolvedValueOnce({ text: '1\n00:00:00,000 --> 00:01:00,000\n<i>English</i>\n' });
+  window.electronAPI = { openSubtitles };
+  await act(async () => root.render(<VideoPlayer channel={{ name: 'EN| Marianne', season: 1, episodeNumber: 2,
+    url: 'https://example.test/private/show.mp4', contentType: 'series' }} />));
+  act(() => container.querySelector('[aria-label="Add subtitles"]').click());
+  expect(openSubtitles).not.toHaveBeenCalled();
+  await act(async () => Simulate.submit(container.querySelector('.subtitle-panel form')));
+  expect(openSubtitles).toHaveBeenCalledWith({ key: '', query: 'Marianne', language: 'en', series: true, season: 1, episode: 2 });
+  await act(async () => container.querySelector('.subtitle-panel .btn-secondary').click());
+  expect(openSubtitles).toHaveBeenLastCalledWith({ key: '', fileId: 42 });
+  expect(container.querySelector('.subtitle-text').textContent).toBe('English');
+  expect(container.querySelector('.subtitle-panel')).toBeNull();
 });

@@ -5,7 +5,9 @@ const fs = require('fs/promises');
 const isDev = require('electron-is-dev');
 const axios = require('axios');
 const { createVodAudio } = require('./vod-audio.cjs');
-const vodAudio = createVodAudio(require('ffmpeg-static').replace('app.asar', 'app.asar.unpacked'));
+const vodAudio = createVodAudio(require('ffmpeg-static').replace('app.asar', 'app.asar.unpacked'), (id, seq, text) => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('subtitle-data', id, seq, text);
+});
 app.on('before-quit', () => vodAudio.close());
 
 const PLAYLIST_TIMEOUT_MS = 60000;
@@ -198,6 +200,46 @@ ipcMain.handle('open-stream-in-browser', async (event, value) => {
     await shell.openExternal(url.href);
     return true;
   } catch { return false; }
+});
+
+ipcMain.handle('open-subtitles', async (event, request) => {
+  if (event.sender !== mainWindow?.webContents) return null;
+  const apiKey = request.key?.trim() || process.env.OPENSUBTITLES_API_KEY;
+  if (!apiKey) return { error: 'Enter your OpenSubtitles API key to search.' };
+  const baseURL = 'https://api.opensubtitles.com/api/v1/';
+  const options = { timeout: 15000, maxRedirects: 0, maxContentLength: 4 * 1024 * 1024 };
+  const api = axios.create({ ...options, baseURL, headers: {
+    'Api-Key': apiKey, 'User-Agent': 'OpenStreamPlayer v' + app.getVersion(),
+  } });
+  try {
+    if (Number.isSafeInteger(request.fileId) && request.fileId > 0) {
+      const { data } = await api.post('download', { file_id: request.fileId, sub_format: 'srt' });
+      const link = new URL(data.link);
+      if (link.protocol !== 'https:' || !/(^|\.)opensubtitles\.(com|org)$/.test(link.hostname)) {
+        return { error: 'Unexpected subtitle download host.' };
+      }
+      // Never forward the API key to the file server.
+      const response = await axios.get(link.href, { ...options, responseType: 'text' });
+      return { text: response.data };
+    }
+    const query = String(request.query || '').trim().slice(0, 140);
+    if (!query || /:\/\//.test(query)) return { error: 'Enter a title to search.' };
+    const params = { query, languages: request.language, type: request.series ? 'episode' : 'movie' };
+    if (request.series) {
+      params.season_number = Number(request.season) || undefined;
+      params.episode_number = Number(request.episode) || undefined;
+    }
+    const { data } = await api.get('subtitles', { params });
+    const results = data.data.flatMap(({ attributes }) => attributes.files.map(file => ({
+      id: file.file_id, name: file.file_name || attributes.release,
+    })));
+    return { results };
+  } catch (error) {
+    const status = error.response?.status;
+    if (status === 401 || status === 403) return { error: 'OpenSubtitles denied access. Check your API key and permissions.' };
+    if (status === 406 || status === 429) return { error: 'OpenSubtitles limit reached. Try later or load a file.' };
+    return { error: 'OpenSubtitles request failed. Try again or load a file.' };
+  }
 });
 
 ipcMain.handle('prepare-live-audio', async (event, id, url) => {
