@@ -1,6 +1,6 @@
 cask "stream-player" do
-  version "0.1.31"
-  sha256 "ecb337d258c4db7b7817766fead041fca79439331e6dcdbead7e71421779dc00"
+  version "0.1.32"
+  sha256 "84ba8a86ba40602fe176f4ed15b1f66667339d1acaf51b96adf0301ea30738b2"
 
   url "https://github.com/Thinkelution/stream-player/releases/download/v#{version}/OpenStreamPlayer-#{version}-arm64.dmg"
   name "OpenStreamPlayer"
